@@ -1,6 +1,7 @@
 // Shared definitions for the Vulkan kernels, ports of kernels.metal (same names, arguments and math).
 // Arguments arrive as push constants in Metal buffer-index order: buffers as 64-bit device addresses (uvec2),
-// scalars as uint. Subgroups are 32 lanes (required at pipeline creation), so lane / sid match Metal's simdgroups.
+// scalars as uint. Subgroups are 32 lanes (required at pipeline creation), so lane / sid match Metal's simdgroups;
+// the qmvi kernels are the exception, at 16.
 #extension GL_EXT_buffer_reference : require
 #extension GL_EXT_buffer_reference_uvec2 : require
 #extension GL_KHR_shader_subgroup_basic : require
@@ -53,8 +54,16 @@ vec4 sigmoid4(vec4 a) {
 }
 
 // 512-point unnormalized Walsh-Hadamard transform of one block held by a subgroup: lane l holds elements
-// l + 32 e (e = 0..15). Same butterflies and stage order as kernels.metal fwht512.
+// 4 l + c + 128 q at v[4 q + c], so each lane loads and stores float4s. Index bits 0, 1 are in the lane, 2 to 6
+// across lanes, 7, 8 in the lane: the same butterflies and stage order as kernels.metal fwht512.
 void fwht512(inout float v[16]) {
+    [[unroll]] for (uint h = 1u; h < 4u; h <<= 1)
+        [[unroll]] for (uint e = 0u; e < 16u; e++)
+            if ((e & h) == 0u) {
+                float a = v[e], b = v[e + h];
+                v[e] = a + b;
+                v[e + h] = a - b;
+            }
     [[unroll]] for (uint m = 1u; m < 32u; m <<= 1) {
         bool up = (LANE & m) != 0u;
         [[unroll]] for (uint e = 0u; e < 16u; e++) {
@@ -62,13 +71,19 @@ void fwht512(inout float v[16]) {
             v[e] = up ? o - v[e] : v[e] + o;
         }
     }
-    [[unroll]] for (uint h = 1u; h < 16u; h <<= 1)
+    [[unroll]] for (uint h = 4u; h < 16u; h <<= 1)
         [[unroll]] for (uint e = 0u; e < 16u; e++)
             if ((e & h) == 0u) {
                 float a = v[e], b = v[e + h];
                 v[e] = a + b;
                 v[e + h] = a - b;
             }
+}
+
+// Stores fwht512's v / sqrt(512) at element b + 128 q + c of x.
+void store_rot(PTR x, uint b, float v[16]) {
+    [[unroll]] for (uint q = 0u; q < 4u; q++)
+        F4p(x).v[(b + 128u * q) >> 2] = vec4(v[4u * q], v[4u * q + 1u], v[4u * q + 2u], v[4u * q + 3u]) * INV_SQRT512;
 }
 
 // Cooperative-matrix tiles store k inside each group of 16 in the order 0, 8, 1, 9, ..., 7, 15, so one packed

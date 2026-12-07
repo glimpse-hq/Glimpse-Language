@@ -6,6 +6,7 @@ layout(local_size_x = 256) in;
 layout(push_constant) uniform P { PTR q; PTR kc; PTR vc; PTR part; uint off_; uint chunk; uint nsplit_; uint H; uint KV; uint threads; PTR dyn; } pc;
 shared float sc[4 * 512];
 shared float ml[8];
+shared vec4 sq[256];
 void main() {
     uint kh = gl_WorkGroupID.x, s = gl_WorkGroupID.y, t = gl_WorkGroupID.z, tid = gl_LocalInvocationIndex;
     uint H = pc.H, KV = pc.KV;
@@ -19,17 +20,13 @@ void main() {
         if (tid < 4u) { Fp(pc.part).v[pp + tid * ns * 258u] = NEG_INF; Fp(pc.part).v[pp + tid * ns * 258u + 1u] = 0.0; }
         return;
     }
-    vec4 qa[4], qb[4];
-    [[unroll]] for (uint h = 0u; h < 4u; h++) {
-        uint qo = (t * H + kh * 4u + h) * 256u + LANE * 8u;
-        qa[h] = f4(pc.q, qo) * 0.0625;
-        qb[h] = f4(pc.q, qo + 4u) * 0.0625;
-    }
+    sq[tid] = f4(pc.q, (t * H + kh * 4u + tid / 64u) * 256u + (tid % 64u) * 4u) * 0.0625;
+    barrier();
     for (uint j = j0 + SID; j < j1; j += 8u) {
         uint ko = (j * KV + kh) * 256u + LANE * 8u;
         vec4 ka = f4(pc.kc, ko), kb = f4(pc.kc, ko + 4u);
         [[unroll]] for (uint h = 0u; h < 4u; h++) {
-            float d = subgroupAdd(dot(qa[h], ka) + dot(qb[h], kb));
+            float d = subgroupAdd(dot(sq[h * 64u + LANE * 2u], ka) + dot(sq[h * 64u + LANE * 2u + 1u], kb));
             if (LANE == 0u) sc[h * 512u + (j - j0)] = d;
         }
     }

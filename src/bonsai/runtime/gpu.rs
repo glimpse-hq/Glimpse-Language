@@ -14,7 +14,7 @@ type CmdBuf = Retained<ProtocolObject<dyn MTLCommandBuffer>>;
 
 pub static METALLIB: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/kernels.metallib"));
 /// Verify cost in decode steps for T = 1..=8 rows (the last token plus T - 1 drafts), accept included
-/// (`bonsai --verify-bench`, M2 Pro, results/rust.md "Optimization 2"). T = 2, 3 use qmvr, T >= 4 the MMA kernel.
+/// (`bonsai --verify-bench`, results/rust.md "Optimization 2"). T = 2, 3 use qmvr, T >= 4 the MMA kernel.
 pub const VERIFY_COST_2B: [f64; 8] = [1.0, 1.57, 2.1, 2.6, 2.6, 2.6, 2.65, 2.65];
 pub const VERIFY_COST_4B: [f64; 8] = [1.0, 1.6, 2.15, 2.8, 2.85, 2.9, 2.95, 3.0];
 

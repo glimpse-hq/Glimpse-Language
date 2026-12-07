@@ -487,9 +487,10 @@ impl Text {
         }
         #[cfg(not(target_os = "macos"))]
         {
-            // T >= 4: the LoRA up projection is added in each matmul's store (u rows of R floats, member i at i * r);
-            // T = 2, 3: by one lora_b pass after the group (qmvr's loop slows down with it inside)
-            let post = t > 3;
+            // T >= 4 (and T = 2, 3 on qmvjr): the LoRA up projection is added in each matmul's store (u rows of R
+            // floats, member i at i * r); otherwise by one lora_b pass after the group (qmvr's loop slows down with
+            // it inside)
+            let post = t > 3 || cmd.lora_in_qmvr();
             for (i, (l, y)) in ls.iter().enumerate() {
                 let lora = group.filter(|_| post).map(|(g, st)| (B(&st.lora.buf, g.b[i]), B(&st.u, i * g.r * 4), g.r, g.rows()));
                 self.qmm(cmd, wb, *l, x, *y, t, add, lora);
@@ -577,7 +578,7 @@ impl Text {
         };
         if t <= 3 {
             // qmv4's math per row (same results as a decode step); the T copies share each weight read
-            cmd.run("qmvr", &args(0, t)[..8], (l.o / 8, 1, 1), (64 * t, 1, 1));
+            cmd.run("qmvr", &args(0, t), (l.o / 8, 1, 1), (64 * t, 1, 1));
         } else if t <= 16 {
             // verify batches: MMA with X as the A operand, 8 rows per pass
             for c in (0..t).step_by(8) {

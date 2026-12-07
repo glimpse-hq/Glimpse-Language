@@ -1,7 +1,8 @@
 //! Thin Vulkan layer with the surface of gpu.rs (Metal): device, queue, kernels precompiled to SPIR-V, buffers
 //! passed to kernels by device address in push constants. A Cmd collects dispatches and copies, each followed
 //! by a barrier (Metal's serial compute encoder), and at commit replays a cached command buffer when the same
-//! stream ran before. Kernels with subgroup operations get 32 lanes, the width they assume.
+//! stream ran before. Kernels with subgroup operations get 32 lanes, the width they assume, except the qmvj
+//! matvecs, which get 16.
 
 use ash::vk;
 use std::collections::HashMap;
@@ -14,16 +15,19 @@ mod spv {
 }
 
 /// Verify cost in decode steps for T = 1..=8 rows (the last token plus T - 1 drafts), accept included: a
-/// synchronous verify round against a pipelined decode step, measured on an RTX 4000 Ada. The verify matmuls run
-/// on cooperative matrices, so rows past the first cost little and the curve is flat.
+/// synchronous verify round against a pipelined decode step. The verify matmuls run on cooperative matrices, so rows
+/// past the first cost little and the curve is flat.
 pub const VERIFY_COST_2B: [f64; 8] = [1.0, 2.2, 2.2, 2.2, 2.25, 2.25, 2.3, 2.35];
 pub const VERIFY_COST_4B: [f64; 8] = [1.0, 2.15, 2.15, 2.15, 2.2, 2.2, 2.25, 2.3];
-/// Without cooperative matrices (2B on an Iris Xe, from per-kernel GPU times): T = 2, 3 run on qmvr, T >= 4 on qmvx,
-/// which spills registers at 32 lanes on Intel.
+/// Without cooperative matrices (2B, from per-kernel GPU times): T = 2, 3 run on qmvr, T >= 4 on qmvx, which spills
+/// registers at 32 lanes on Intel.
 pub const VERIFY_COST_PLAIN: [f64; 8] = [1.0, 1.2, 1.6, 16.0, 16.0, 16.0, 16.0, 16.0];
+/// On the qmvj kernels (2B, measured rounds): T = 2, 3 on qmvjr, 4 to 8 on qmvjr8.
+pub const VERIFY_COST_SG16: [f64; 8] = [1.0, 1.39, 1.63, 2.08, 2.36, 2.58, 2.86, 3.08];
 
 /// Prompt tokens per prefill submission (up to 16 more for the last). Windows resets the GPU when a submission runs
-/// past 2 s; an Iris Xe takes about 0.6 s per 32 rows, and qmm3 tiles 32 rows, so smaller submissions cost little.
+/// past 2 s; integrated graphics take about 0.6 s per 32 rows, and qmm3 tiles 32 rows, so smaller submissions cost
+/// little.
 pub const PREFILL_ROWS: usize = 32;
 
 /// All kernels as built, for identifying saved states made with other kernels.
@@ -362,6 +366,8 @@ pub struct Gpu {
     coopmat: bool,
     /// Split-K partials of qmm_cm.
     part: Option<Buffer>,
+    /// No cooperative matrices, and 16-lane subgroups: T <= 16 matvecs run on the qmvj kernels.
+    sg16: bool,
 }
 
 /// Workgroups a T > 1 matmul should have before it splits K (several per SM on the GPUs we target).
@@ -460,13 +466,21 @@ impl Gpu {
             pool: Mutex::new(Pool { pool, free: Vec::new() }),
             mem,
         });
-        let pipes = make_pipes(&sh.device, control, coopmat)?;
+        // Intel: 32 lanes make the matvecs spill registers, 16 do not
+        let sg16 = !coopmat && control && {
+            let mut sgc = vk::PhysicalDeviceSubgroupSizeControlProperties::default();
+            let mut p2 = vk::PhysicalDeviceProperties2::default().push_next(&mut sgc);
+            unsafe { sh.instance.get_physical_device_properties2(pd, &mut p2) };
+            sgc.min_subgroup_size <= 16 && sgc.max_subgroup_size >= 16
+        };
+        let pipes = make_pipes(&sh.device, control, coopmat, sg16)?;
         let part = coopmat.then(|| sh.alloc(PART_BYTES, false, true));
-        Ok(Gpu { sh, pipes, name, coopmat, part })
+        Ok(Gpu { sh, pipes, name, coopmat, part, sg16 })
     }
 
     pub fn verify_cost(&self, hidden: usize) -> &'static [f64; 8] {
         match (self.coopmat, hidden <= 2048) {
+            (false, _) if self.sg16 => &VERIFY_COST_SG16,
             (false, _) => &VERIFY_COST_PLAIN,
             (true, true) => &VERIFY_COST_2B,
             (true, false) => &VERIFY_COST_4B,
@@ -541,14 +555,18 @@ impl Gpu {
     }
 }
 
-fn make_pipes(device: &ash::Device, control: bool, coopmat: bool) -> Result<HashMap<&'static str, Pipe>, String> {
+fn make_pipes(device: &ash::Device, control: bool, coopmat: bool, sg16: bool) -> Result<HashMap<&'static str, Pipe>, String> {
     let range = [vk::PushConstantRange::default().stage_flags(vk::ShaderStageFlags::COMPUTE).offset(0).size(PUSH_BYTES)];
     let mut modules = Vec::new();
     let mut layouts = Vec::new();
     let mut subgroups = Vec::new();
     // Intel's compiler crashes the process on a cooperative-matrix kernel when the device has none
-    let kernels: Vec<&(&str, &[u8])> =
-        spv::SPV.iter().filter(|(n, _)| coopmat || !(n.starts_with("qmm_") || n.ends_with("_cm"))).collect();
+    let replaced = ["qmv3", "qmv4", "qmv4s", "qmvr", "qmvx"];
+    let kernels: Vec<&(&str, &[u8])> = spv::SPV
+        .iter()
+        .filter(|(n, _)| coopmat || !(n.starts_with("qmm_") || n.ends_with("_cm")))
+        .filter(|(n, _)| if sg16 { !replaced.contains(n) } else { !n.starts_with("qmvj") })
+        .collect();
     for (name, bytes) in kernels.iter().copied() {
         let words = ash::util::read_spv(&mut std::io::Cursor::new(bytes)).map_err(|e| format!("{name}: {e}"))?;
         let m = unsafe { device.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&words), None) }
@@ -559,8 +577,13 @@ fn make_pipes(device: &ash::Device, control: bool, coopmat: bool) -> Result<Hash
         layouts.push(l);
         subgroups.push(uses_subgroups(&words));
     }
-    let mut req: Vec<vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo> =
-        kernels.iter().map(|_| vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo::default().required_subgroup_size(SUBGROUP)).collect();
+    let mut req: Vec<vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo> = kernels
+        .iter()
+        .map(|(n, _)| {
+            let size = if n.starts_with("qmvj") { 16 } else { SUBGROUP };
+            vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo::default().required_subgroup_size(size)
+        })
+        .collect();
     let infos: Vec<vk::ComputePipelineCreateInfo> = req
         .iter_mut()
         .enumerate()
@@ -838,6 +861,11 @@ fn fill_params(p: &RawBuf, ops: &[Op]) {
 }
 
 impl<'g> Cmd<'g> {
+    /// Whether T = 2, 3 matmuls take the LoRA up projection in their store (qmvjr) instead of a lora_b pass.
+    pub fn lora_in_qmvr(&self) -> bool {
+        self.gpu.sg16
+    }
+
     /// Dispatch `groups` workgroups. The workgroup size is the kernel's own; `threads.0` is passed after the
     /// arguments for kernels that size their work by it.
     pub fn run(&mut self, name: &str, args: &[Arg], groups: (usize, usize, usize), threads: (usize, usize, usize)) {
@@ -872,17 +900,20 @@ impl<'g> Cmd<'g> {
                 return self.dispatch(name, &a, groups, threads);
             }
         }
-        // K = 2048: 2 subgroups x 4 rows per workgroup (as Metal); longer K (the MLP down projection): 4 rows per
-        // workgroup with K split over 4 subgroups, which halves its latency on the RTX 4000 Ada
+        // sg16: the qmvj kernels. Otherwise K = 2048: 2 subgroups x 4 rows per workgroup (as Metal); longer K (the
+        // MLP down projection): 4 rows per workgroup with K split over 4 subgroups, which halves its latency
         let (name, groups) = match name {
+            "qmv4" if self.gpu.sg16 => ("qmvj", (u(5) / 16, 1, 1)),
+            "qmv3" if self.gpu.sg16 => ("qmvj3", (u(23) / 16 + u(22), 1, 1)),
+            "qmvr" | "qmvx" if self.gpu.sg16 => (if u(7) <= 3 { "qmvjr" } else { "qmvjr8" }, (u(5) / 16, 1, 1)),
             "qmv4" if u(4) > 2048 => ("qmv4s", (u(5) / 4, 1, 1)),
             _ => (name, groups),
         };
         self.dispatch(name, args, groups, threads);
     }
 
-    /// A T > 1 matmul (qmm3 / qmvx / qmvr arguments) on qmm_cm. qmvr has no LoRA arguments: its LoRA runs in
-    /// the lora_b pass after it.
+    /// A T > 1 matmul (qmm3 / qmvx / qmvr arguments) on qmm_cm. qmvr's LoRA rank is 0: its LoRA runs in the
+    /// lora_b pass after it.
     fn run_cm(&mut self, args: &[Arg]) {
         let u = |i: usize| match args[i] {
             Arg::U32(v) => v as usize,
@@ -893,8 +924,7 @@ impl<'g> Cmd<'g> {
             Arg::Buf(b) => b,
             Arg::U32(_) => unreachable!("matmul argument {i} is not a buffer"),
         };
-        // qmvr has no LoRA arguments (its LoRA runs in the lora_b pass after it)
-        let (bm, uu, lr, ur) = if args.len() >= 12 { (buf(8), buf(9), u(10), u(11)) } else { (buf(1), buf(1), 0, 0) };
+        let (bm, uu, lr, ur) = (buf(8), buf(9), u(10), u(11));
         assert!(lr <= 128, "LoRA rank {lr} over 128");
         // verify batches (T <= 16): qmv_cm, 128 rows per workgroup; longer: qmm_cm, 64 rows x 32 tokens
         let (kernel, rows, tile) = if t <= 16 && o % 128 == 0 { ("qmv_cm", 128, 16) } else { ("qmm_cm", 64, 32) };
@@ -1097,9 +1127,9 @@ impl<'g> Cmd<'g> {
 fn prof_label(name: &str, args: &[Arg]) -> String {
     let u: Vec<u32> = args.iter().filter_map(|a| if let Arg::U32(v) = a { Some(*v) } else { None }).collect();
     match name {
-        "qmv4" | "qmv4s" => format!("{name} {}x{}", u[1], u[0]),
-        "qmv3" => format!("qmv3 {}x{}", u[5], u[0]),
-        "qmvr" | "qmvx" | "qmm3" => format!("{name} {}x{} T{}", u[1], u[0], u[3]),
+        "qmv4" | "qmv4s" | "qmvj" => format!("{name} {}x{}", u[1], u[0]),
+        "qmv3" | "qmvj3" => format!("{name} {}x{}", u[5], u[0]),
+        "qmvr" | "qmvjr" | "qmvjr8" | "qmvx" | "qmm3" => format!("{name} {}x{} T{}", u[1], u[0], u[3]),
         "qmm_cm" | "qmv_cm" => format!("{name} {}x{} T{} s{}", u[1], u[0], u[3], u[0].div_ceil(u[6].max(1))),
         _ => name.to_string(),
     }
