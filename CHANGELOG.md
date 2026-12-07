@@ -1,10 +1,11 @@
 # Changelog
 
-## Unreleased
+## 0.4.1
 
 ### Changed
 
 - `bonsai`: Glimpse C1 writes 2.5 to 3.5 times faster on Intel Iris Xe graphics, from 21 tokens a second to 53 to 74.
+- Requires serde_json 1.0.157 or later, which fixes two JSON parsing advisories (RUSTSEC-2026-0649, RUSTSEC-2026-0650).
 
 ## 0.4.0
 
