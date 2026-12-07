@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+
+- `bonsai`: Glimpse C1 writes 2.5 to 3.5 times faster on Intel Iris Xe graphics, from 21 tokens a second to 53 to 74.
+
 ## 0.4.0
 
 ### Changed

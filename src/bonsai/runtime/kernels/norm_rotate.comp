@@ -10,23 +10,20 @@ shared float lred[16];
 void main() {
     uint D = pc.D, K = D, t = gl_WorkGroupID.x, nch = (D + CHUNK - 1u) / CHUNK;
     uint xo = t * D;
-    uint c0 = gl_WorkGroupID.y * CHUNK + SID * 512u + LANE;
-    bool mine = gl_WorkGroupID.y < nch && c0 < D;
-    float xv[16], wv[16], sv[16];
-    if (mine) [[unroll]] for (uint i = 0u; i < 16u; i++) {
-        uint e = c0 + 32u * i;
-        xv[i] = Fp(pc.h).v[xo + e]; wv[i] = Fp(pc.w).v[e]; sv[i] = Fp(pc.signs).v[e];
-    }
+    uint b = gl_WorkGroupID.y * CHUNK + SID * 512u + 4u * LANE;
+    bool mine = gl_WorkGroupID.y < nch && b < D;
+    vec4 xv[4];
+    if (mine) [[unroll]] for (uint q = 0u; q < 4u; q++) xv[q] = f4(pc.h, xo + b + 128u * q);
     float r = inversesqrt(row_ss(pc.h, xo, D) / float(D) + EPS);
     LORA_ROW(nch, f4(pc.h, xo + k) * r * f4(pc.w, k))
     if (!mine) return;
     float v[16];
-    [[unroll]] for (uint i = 0u; i < 16u; i++) {
-        uint e = c0 + 32u * i;
-        float a = (xv[i] * r) * wv[i];
-        if (pc.write_xn != 0u) Fp(pc.xn).v[xo + e] = a;
-        v[i] = a * sv[i];
+    [[unroll]] for (uint q = 0u; q < 4u; q++) {
+        vec4 a = (xv[q] * r) * f4(pc.w, b + 128u * q);
+        if (pc.write_xn != 0u) F4p(pc.xn).v[(xo + b + 128u * q) >> 2] = a;
+        a = a * f4(pc.signs, b + 128u * q);
+        v[4u * q] = a.x; v[4u * q + 1u] = a.y; v[4u * q + 2u] = a.z; v[4u * q + 3u] = a.w;
     }
     fwht512(v);
-    [[unroll]] for (uint i = 0u; i < 16u; i++) Fp(pc.xr).v[xo + c0 + 32u * i] = v[i] * INV_SQRT512;
+    store_rot(pc.xr, xo + b, v);
 }

@@ -1,0 +1,13 @@
+#version 460
+#include "common.glsl"
+#include "qmv.glsl"
+#define TM 1u
+#include "qmvj.glsl"
+// qmv4 on qmvj_rows. Grid O / 16.
+layout(push_constant) uniform P { PTR W; PTR S; PTR x; PTR y; uint K; uint O; uint add; PTR B; PTR u; uint lr; } pc;
+void main() {
+    uint row0 = gl_WorkGroupID.x * 16u;
+    qmvj_rows(pc.W, pc.S, pc.x, pc.K, row0, 1u);
+    uint r = gl_LocalInvocationIndex, n = row0 + r;
+    if (r < 16u) store_post(pc.y, n, qmvj_sum(0u, r), pc.add, pc.B, n * pc.lr, pc.u, 0u, pc.lr);
+}

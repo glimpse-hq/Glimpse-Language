@@ -11,14 +11,15 @@ void main() {
     uint D = pc.D, K = D, t = gl_WorkGroupID.x, nch = (D + CHUNK - 1u) / CHUNK;
     uint xo = t * D;
     LORA_ROW(nch, silu4(f4(pc.g, xo + k)) * f4(pc.u, xo + k))
-    uint c0 = gl_WorkGroupID.y * CHUNK + SID * 512u + LANE;
-    if (c0 >= D) return;
+    uint b = gl_WorkGroupID.y * CHUNK + SID * 512u + 4u * LANE;
+    if (b >= D) return;
     float v[16];
-    [[unroll]] for (uint i = 0u; i < 16u; i++) {
-        uint e = c0 + 32u * i;
-        float a = Fp(pc.g).v[xo + e];
-        v[i] = ((a * Fp(pc.u).v[xo + e]) * (1.0 / (1.0 + exp(-a)))) * Fp(pc.signs).v[e];
+    [[unroll]] for (uint q = 0u; q < 4u; q++) {
+        uint e = b + 128u * q;
+        vec4 a = f4(pc.g, xo + e);
+        a = ((a * f4(pc.u, xo + e)) * (1.0 / (1.0 + exp(-a)))) * f4(pc.signs, e);
+        v[4u * q] = a.x; v[4u * q + 1u] = a.y; v[4u * q + 2u] = a.z; v[4u * q + 3u] = a.w;
     }
     fwht512(v);
-    [[unroll]] for (uint i = 0u; i < 16u; i++) Fp(pc.xr).v[xo + c0 + 32u * i] = v[i] * INV_SQRT512;
+    store_rot(pc.xr, xo + b, v);
 }

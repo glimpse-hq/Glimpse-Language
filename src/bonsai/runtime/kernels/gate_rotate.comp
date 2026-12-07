@@ -12,15 +12,15 @@ void main() {
     uint W = pc.W, K = W, t = gl_WorkGroupID.x, nch = (W + CHUNK - 1u) / CHUNK;
     uint ao = t * W, qo = t * 2u * W;
     LORA_ROW(nch, f4(pc.attn, ao + k) * sigmoid4(f4(pc.qp, qo + (k >> 8) * 512u + 256u + (k & 255u))))
-    uint c0 = gl_WorkGroupID.y * CHUNK + SID * 512u + LANE;
-    if (c0 >= W) return;
+    uint b = gl_WorkGroupID.y * CHUNK + SID * 512u + 4u * LANE;
+    if (b >= W) return;
     float v[16];
-    [[unroll]] for (uint i = 0u; i < 16u; i++) {
-        uint e = c0 + 32u * i, hd = e >> 8, d = e & 255u;
-        float gt = Fp(pc.qp).v[qo + hd * 512u + 256u + d];
-        float a = Fp(pc.attn).v[ao + e];
-        v[i] = (a * (1.0 / (1.0 + exp(-gt)))) * Fp(pc.signs).v[e];
+    [[unroll]] for (uint q = 0u; q < 4u; q++) {
+        uint e = b + 128u * q, hd = e >> 8, d = e & 255u;
+        vec4 gt = f4(pc.qp, qo + hd * 512u + 256u + d);
+        vec4 a = (f4(pc.attn, ao + e) * (1.0 / (1.0 + exp(-gt)))) * f4(pc.signs, e);
+        v[4u * q] = a.x; v[4u * q + 1u] = a.y; v[4u * q + 2u] = a.z; v[4u * q + 3u] = a.w;
     }
     fwht512(v);
-    [[unroll]] for (uint i = 0u; i < 16u; i++) Fp(pc.xr).v[ao + c0 + 32u * i] = v[i] * INV_SQRT512;
+    store_rot(pc.xr, ao + b, v);
 }
