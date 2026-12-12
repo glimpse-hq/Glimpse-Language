@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.4.2
+
+### Changed
+
+- Bonsai uses less memory and prepares prompts faster. In paired tests, the first Glimpse C1 2B cleanup after prompt prewarming took 26% less time on Windows and 9% less on macOS.
+
 ## 0.4.1
 
 ### Changed
