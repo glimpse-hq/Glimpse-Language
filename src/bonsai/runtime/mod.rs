@@ -337,8 +337,8 @@ impl Model {
         Ok(())
     }
 
-    /// Runs `ids` through the model; returns argmax after the last row.
-    pub fn prefill(&mut self, ids: &[u32], pos: &[[i32; 3]]) -> u32 {
+    /// Prefix snapshots only need layer state, so they skip the vocabulary projection.
+    pub fn prefill(&mut self, ids: &[u32], pos: &[[i32; 3]], predict: bool) -> u32 {
         self.flush_accept();
         let mut next = 0;
         let mut i = 0;
@@ -355,7 +355,7 @@ impl Model {
             let mut cmd = self.gpu.begin();
             self.text.encode_embed(&mut cmd, wb, t);
             self.text.encode_layers(&mut cmd, wb, t, false);
-            let last = i + t == ids.len();
+            let last = predict && i + t == ids.len();
             if last {
                 self.text.encode_head(&mut cmd, wb, t - 1, 1);
             }
@@ -437,9 +437,9 @@ impl Model {
         (0..n as i32).map(|k| [start + k; 3]).collect()
     }
 
-    /// Restores the cached state after `prefix` (token ids) from memory or `prefix_dir`, or prefills and
+    /// Optionally restores the cached state after `prefix` (token ids) from memory or `prefix_dir`, or prefills and
     /// caches it. Returns the number of tokens served from a cache.
-    pub fn start_prefix(&mut self, prefix: &[u32]) -> usize {
+    pub fn start_prefix(&mut self, prefix: &[u32], restore: bool) -> usize {
         self.pending = None;
         if prefix.is_empty() {
             self.reset();
@@ -451,16 +451,18 @@ impl Model {
             self.load_prefix(prefix)
         });
         if let Some(p) = hit {
-            let mut cmd = self.gpu.begin();
-            self.text.encode_copy_state(&mut cmd, &p.snap, &self.text.state);
-            cmd.finish();
-            self.text.state.len = p.snap.len;
-            self.text.state.pos = p.snap.pos;
+            if restore {
+                let mut cmd = self.gpu.begin();
+                self.text.encode_copy_state(&mut cmd, &p.snap, &self.text.state);
+                cmd.finish();
+                self.text.state.len = p.snap.len;
+                self.text.state.pos = p.snap.pos;
+            }
             self.prefixes.insert(0, p);
             return prefix.len();
         }
         self.reset();
-        self.prefill(prefix, &Self::text_positions(0, prefix.len()));
+        self.prefill(prefix, &Self::text_positions(0, prefix.len()), false);
         let mut snap = self.new_snapshot(self.text.state.len);
         snap.len = self.text.state.len;
         snap.pos = self.text.state.pos;
@@ -575,7 +577,7 @@ impl Model {
             }
             None => Vec::new(),
         };
-        self.start_prefix(&ids)
+        self.start_prefix(&ids, true)
     }
 
     /// Drops the prefix states held in memory (saved files stay).
@@ -615,7 +617,7 @@ impl Model {
         let pos = Self::text_positions(self.text.state.pos, raw.len());
         st.prompt_tokens = raw.len();
         let tp = Instant::now();
-        let next = self.prefill(&raw, &pos);
+        let next = self.prefill(&raw, &pos, true);
         st.prefill_s = tp.elapsed().as_secs_f64();
         st.ttft_s = t0.elapsed().as_secs_f64();
         let td = Instant::now();

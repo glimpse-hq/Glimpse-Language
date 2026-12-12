@@ -122,7 +122,7 @@ impl Model {
 
     /// Restores or builds the cached state after the system turn. Returns the prefix length. Without `save`
     /// the state stays in memory only.
-    fn start_system(&mut self, system: &str, save: bool) -> Result<usize, RunError> {
+    fn start_system(&mut self, system: &str, save: bool, restore: bool) -> Result<usize, RunError> {
         let ids = if system.trim().is_empty() {
             Vec::new()
         } else {
@@ -138,7 +138,7 @@ impl Model {
         }
         // Without a directory start_prefix neither loads nor saves the state.
         let dir = if save { None } else { self.prefix_dir.take() };
-        self.start_prefix(&ids);
+        self.start_prefix(&ids, restore);
         if dir.is_some() {
             self.prefix_dir = dir;
         }
@@ -146,7 +146,7 @@ impl Model {
     }
 
     pub(crate) fn prewarm_system(&mut self, system: &str, save: bool) -> Result<(), RunError> {
-        self.start_system(system, save).map(|_| ())
+        self.start_system(system, save, false).map(|_| ())
     }
 
     /// Deletes saved prefix states this model cannot load (made by another executable, model, adapter or
@@ -196,7 +196,7 @@ impl Model {
         on_text: &mut dyn FnMut(&str) -> ControlFlow<()>,
     ) -> Result<Run, RunError> {
         let t0 = Instant::now();
-        let prefix = self.start_system(system, save_prompt)?;
+        let prefix = self.start_system(system, save_prompt, true)?;
         let t = &self.template;
         let raw = encode_turn(&self.tok, t.user.0, user, &format!("{}{}", t.user.1, t.assistant));
         let context = self.text.ctx;
