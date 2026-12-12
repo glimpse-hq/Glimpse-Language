@@ -19,7 +19,9 @@ pub const VERIFY_COST_2B: [f64; 8] = [1.0, 1.57, 2.1, 2.6, 2.6, 2.6, 2.65, 2.65]
 pub const VERIFY_COST_4B: [f64; 8] = [1.0, 1.6, 2.15, 2.8, 2.85, 2.9, 2.95, 3.0];
 
 /// Prompt tokens per prefill submission.
-pub const PREFILL_ROWS: usize = super::model::TMAX;
+pub const PREFILL_ROWS: usize = 512;
+pub const MAX_PREFILL_ROWS: usize = PREFILL_ROWS;
+pub const SMALL_ATTN_ROWS: usize = 1;
 
 /// All kernels as built, for identifying saved states made with other kernels.
 pub static KERNEL_BLOB: &[u8] = METALLIB;

@@ -454,3 +454,588 @@
 -    }
 -}
 -
+--- a/src/bonsai/runtime/gpu.rs
++++ b/src/bonsai/runtime/gpu.rs
+@@ -19,7 +19,9 @@ pub const VERIFY_COST_2B: [f64; 8] = [1.0, 1.57, 2.1, 2.6, 2.6, 2.6, 2.65, 2.65]
+ pub const VERIFY_COST_4B: [f64; 8] = [1.0, 1.6, 2.15, 2.8, 2.85, 2.9, 2.95, 3.0];
+
+ /// Prompt tokens per prefill submission.
+-pub const PREFILL_ROWS: usize = super::model::TMAX;
++pub const PREFILL_ROWS: usize = 512;
++pub const MAX_PREFILL_ROWS: usize = PREFILL_ROWS;
++pub const SMALL_ATTN_ROWS: usize = 1;
+
+ /// All kernels as built, for identifying saved states made with other kernels.
+ pub static KERNEL_BLOB: &[u8] = METALLIB;
+--- a/src/bonsai/runtime/gpu_vk.rs
++++ b/src/bonsai/runtime/gpu_vk.rs
+@@ -29,6 +29,9 @@ pub const VERIFY_COST_SG16: [f64; 8] = [1.0, 1.39, 1.63, 2.08, 2.36, 2.58, 2.86,
+ /// past 2 s; integrated graphics take about 0.6 s per 32 rows, and qmm3 tiles 32 rows, so smaller submissions cost
+ /// little.
+ pub const PREFILL_ROWS: usize = 32;
++pub const MAX_PREFILL_ROWS: usize = PREFILL_ROWS + 16;
++/// Spread short batches across more workgroups.
++pub const SMALL_ATTN_ROWS: usize = 16;
+
+ /// All kernels as built, for identifying saved states made with other kernels.
+ pub static KERNEL_BLOB: &[u8] = spv::ALL;
+@@ -551,7 +554,7 @@ impl Gpu {
+     }
+
+     pub fn begin(&self) -> Cmd<'_> {
+-        Cmd { gpu: self, ops: Vec::with_capacity(320), attn_ns: None, labels: profiling().then(Vec::new) }
++        Cmd { gpu: self, ops: Vec::with_capacity(320), labels: profiling().then(Vec::new) }
+     }
+ }
+
+@@ -637,13 +640,6 @@ impl<'a> From<B<'a>> for Arg<'a> {
+         Arg::Buf(b)
+     }
+ }
+-fn copy<'a>(a: &Arg<'a>) -> Arg<'a> {
+-    match a {
+-        Arg::Buf(b) => Arg::Buf(*b),
+-        Arg::U32(v) => Arg::U32(*v),
+-    }
+-}
+-
+ impl<'a> From<u32> for Arg<'a> {
+     fn from(v: u32) -> Self {
+         Arg::U32(v)
+@@ -653,8 +649,6 @@ impl<'a> From<u32> for Arg<'a> {
+ pub struct Cmd<'g> {
+     gpu: &'g Gpu,
+     ops: Vec<Op>,
+-    /// Split count chosen for the last attn_split, for the attn_combine after it.
+-    attn_ns: Option<u32>,
+     /// Kernel labels per op when profiling.
+     labels: Option<Vec<String>>,
+ }
+@@ -876,30 +870,6 @@ impl<'g> Cmd<'g> {
+             Some(Arg::U32(v)) => *v as usize,
+             _ => unreachable!("{name}: argument {i} is not a scalar"),
+         };
+-        // verify batches: 64-key attention chunks (as decode) instead of the prefill's 512, so the few query rows
+-        // still spread over enough workgroups
+-        if name == "attn_split" && groups.2 <= 16 && u(5) == 512 {
+-            let n = u(4) + groups.2;
+-            let ns = n.div_ceil(64);
+-            self.attn_ns = Some(ns as u32);
+-            let a: Vec<Arg> = args
+-                .iter()
+-                .enumerate()
+-                .map(|(i, a)| match (i, a) {
+-                    (5, _) => Arg::U32(64),
+-                    (6, _) => Arg::U32(ns as u32),
+-                    (_, Arg::Buf(b)) => Arg::Buf(*b),
+-                    (_, Arg::U32(v)) => Arg::U32(*v),
+-                })
+-                .collect();
+-            return self.dispatch(name, &a, (groups.0, ns, groups.2), threads);
+-        }
+-        if name == "attn_combine" {
+-            if let Some(ns) = self.attn_ns.take() {
+-                let a = [copy(&args[0]), copy(&args[1]), Arg::U32(ns), copy(&args[3])];
+-                return self.dispatch(name, &a, groups, threads);
+-            }
+-        }
+         // sg16: the qmvj kernels. Otherwise K = 2048: 2 subgroups x 4 rows per workgroup (as Metal); longer K (the
+         // MLP down projection): 4 rows per workgroup with K split over 4 subgroups, which halves its latency
+         let (name, groups) = match name {
+--- a/src/bonsai/runtime/mod.rs
++++ b/src/bonsai/runtime/mod.rs
+@@ -50,7 +50,7 @@ impl Default for Spec {
+         Spec {
+             ngram_max: 3,
+             ngram_min: 1,
+-            draft_max: 7,
++            draft_max: model::VMAX - 1,
+         }
+     }
+ }
+@@ -348,7 +348,7 @@ impl Model {
+             }
+             // a remainder of up to 16 rows joins the chunk before it, keeping the matmuls on their T > 16 kernel
+             let left = ids.len() - i;
+-            let t = if left <= gpu::PREFILL_ROWS + 16 { left } else { gpu::PREFILL_ROWS }.min(TMAX);
++            let t = if left <= TMAX { left } else { gpu::PREFILL_ROWS };
+             self.text.write_ids(&ids[i..i + t]);
+             self.text.write_pos(&pos[i..i + t]);
+             let wb = &self.w.buf;
+@@ -446,7 +446,10 @@ impl Model {
+             return 0;
+         }
+         let hit = self.prefixes.iter().position(|p| p.ids == prefix && p.adapter == self.adapter);
+-        let hit = hit.map(|i| self.prefixes.remove(i)).or_else(|| self.load_prefix(prefix));
++        let hit = hit.map(|i| self.prefixes.remove(i)).or_else(|| {
++            self.prefixes.truncate(PREFIX_SLOTS - 1);
++            self.load_prefix(prefix)
++        });
+         if let Some(p) = hit {
+             let mut cmd = self.gpu.begin();
+             self.text.encode_copy_state(&mut cmd, &p.snap, &self.text.state);
+@@ -467,7 +470,6 @@ impl Model {
+         let p = Prefix { ids: prefix.to_vec(), adapter: self.adapter, snap };
+         self.save_prefix(&p);
+         self.prefixes.insert(0, p);
+-        self.prefixes.truncate(PREFIX_SLOTS);
+         0
+     }
+
+--- a/src/bonsai/runtime/model.rs
++++ b/src/bonsai/runtime/model.rs
+@@ -6,14 +6,14 @@ use super::lora::{Group, Lora};
+ use super::weights::Weights;
+
+ /// Largest chunk of tokens one forward call takes; longer prompts are split.
+-pub const TMAX: usize = 512;
++pub const TMAX: usize = gpu::MAX_PREFILL_ROWS;
+ /// Largest speculative verify chunk (rows whose logits and GDN inputs are kept per layer).
+-pub const VMAX: usize = 16;
++pub const VMAX: usize = 8;
+ const ARGMAX_GROUPS: usize = 128;
+ /// Rotation kernels handle this many values per threadgroup (kernels.metal CHUNK).
+ const CHUNK: usize = 2048;
+-/// Prefill attention splits keys into 512-wide chunks; ctx <= 4096 gives at most 8.
+-const MAX_SPLITS: usize = 8;
++const SMALL_CHUNK: usize = 64;
++const PREFILL_CHUNK: usize = 512;
+
+ /// Model sizes from config.json.
+ #[derive(Debug, Clone)]
+@@ -317,6 +317,7 @@ impl Text {
+             .collect();
+         gpu::write(&inv_freq, 0, &freqs);
+         let logit_rows = VMAX;
++        let partials = (gpu::SMALL_ATTN_ROWS * ctx.div_ceil(SMALL_CHUNK)).max(TMAX * ctx.div_ceil(PREFILL_CHUNK));
+         let f4 = |n: usize| gpu.buffer(n * 4);
+         // buffers the host reads or writes every step
+         let io = |n: usize| gpu.io_buffer(n * 4);
+@@ -337,7 +338,7 @@ impl Text {
+             pos: io(3 * TMAX),
+             logits: f4(logit_rows * cfg.vocab),
+             pv: f4(logit_rows * ARGMAX_GROUPS),
+-            apart: f4(TMAX * cfg.heads * MAX_SPLITS * 258),
++            apart: f4(partials * cfg.heads * 258),
+             pi: f4(logit_rows * ARGMAX_GROUPS),
+             out: io(logit_rows),
+             dtok: io(2),
+@@ -845,7 +846,7 @@ impl Text {
+                     );
+                     // decode: 64-key chunks for parallelism; prefill: 512-key chunks to bound the partials
+                     let n = st.len + t;
+-                    let chunk = if t == 1 { 64 } else { 512 };
++                    let chunk = if t <= gpu::SMALL_ATTN_ROWS { SMALL_CHUNK } else { PREFILL_CHUNK };
+                     let ns = n.div_ceil(chunk);
+                     cmd.run(
+                         "attn_split",
+--- a/src/bonsai/runtime/mod.rs
++++ b/src/bonsai/runtime/mod.rs
+@@ -338,5 +338,5 @@
+     }
+-
+-    /// Runs `ids` through the model; returns argmax after the last row.
+-    pub fn prefill(&mut self, ids: &[u32], pos: &[[i32; 3]]) -> u32 {
++
++    /// Prefix snapshots only need layer state, so they skip the vocabulary projection.
++    pub fn prefill(&mut self, ids: &[u32], pos: &[[i32; 3]], predict: bool) -> u32 {
+         self.flush_accept();
+@@ -357,3 +357,3 @@
+             self.text.encode_layers(&mut cmd, wb, t, false);
+-            let last = i + t == ids.len();
++            let last = predict && i + t == ids.len();
+             if last {
+@@ -440,4 +440,4 @@
+-    /// Restores the cached state after `prefix` (token ids) from memory or `prefix_dir`, or prefills and
++    /// Optionally restores the cached state after `prefix` (token ids) from memory or `prefix_dir`, or prefills and
+     /// caches it. Returns the number of tokens served from a cache.
+-    pub fn start_prefix(&mut self, prefix: &[u32]) -> usize {
++    pub fn start_prefix(&mut self, prefix: &[u32], restore: bool) -> usize {
+         self.pending = None;
+@@ -453,7 +453,9 @@
+         if let Some(p) = hit {
+-            let mut cmd = self.gpu.begin();
+-            self.text.encode_copy_state(&mut cmd, &p.snap, &self.text.state);
+-            cmd.finish();
+-            self.text.state.len = p.snap.len;
+-            self.text.state.pos = p.snap.pos;
++            if restore {
++                let mut cmd = self.gpu.begin();
++                self.text.encode_copy_state(&mut cmd, &p.snap, &self.text.state);
++                cmd.finish();
++                self.text.state.len = p.snap.len;
++                self.text.state.pos = p.snap.pos;
++            }
+             self.prefixes.insert(0, p);
+@@ -462,3 +464,3 @@
+         self.reset();
+-        self.prefill(prefix, &Self::text_positions(0, prefix.len()));
++        self.prefill(prefix, &Self::text_positions(0, prefix.len()), false);
+         let mut snap = self.new_snapshot(self.text.state.len);
+@@ -577,3 +579,3 @@
+         };
+-        self.start_prefix(&ids)
++        self.start_prefix(&ids, true)
+     }
+@@ -617,3 +619,3 @@
+         let tp = Instant::now();
+-        let next = self.prefill(&raw, &pos);
++        let next = self.prefill(&raw, &pos, true);
+         st.prefill_s = tp.elapsed().as_secs_f64();
+--- a/src/bonsai/runtime/tokenizer.rs
++++ b/src/bonsai/runtime/tokenizer.rs
+@@ -2,8 +2,23 @@
+ //! input is assumed to be NFC already, which macOS and Windows text input is in practice.
+
+-use std::collections::HashMap;
++use std::cmp::Reverse;
++use std::collections::{BinaryHeap, HashMap};
+ use std::path::Path;
+
++struct Symbol {
++    id: u32,
++    prev: usize,
++    next: usize,
++    rank: Option<u32>,
++}
++
++#[derive(Default)]
++struct MergeWork {
++    nodes: Vec<Symbol>,
++    queue: BinaryHeap<Reverse<(u32, usize, u32)>>, // rank, left position, merged id
++}
++
+ pub struct Tokenizer {
++    ranges: Vec<usize>,
+     merges: Vec<(u64, u32, u32)>, // sorted (left << 32 | right, rank, merged id)
+     byte_id: [u32; 256],
+@@ -36,4 +51,16 @@
+     }
+     map
++}
++
++// Index common left tokens directly and keep one sorted tail for the rest.
++const DIRECT: usize = 1024;
++
++fn merge_ranges(merges: &[(u64, u32, u32)]) -> Vec<usize> {
++    let mut ranges = Vec::with_capacity(DIRECT + 2);
++    for id in 0..=DIRECT {
++        ranges.push(merges.partition_point(|m| m.0 < (id as u64) << 32));
++    }
++    ranges.push(merges.len());
++    ranges
+ }
+
+@@ -126,4 +153,5 @@
+         }
+         Ok(Tokenizer {
++            ranges: merge_ranges(&merges),
+             merges,
+             byte_id,
+@@ -193,5 +221,5 @@
+             .collect();
+         let blob = rd(&mut p, nb)?.to_vec();
+-        let merges = rd(&mut p, nm * 16)?
++        let merges: Vec<_> = rd(&mut p, nm * 16)?
+             .chunks_exact(16)
+             .map(|c| {
+@@ -214,4 +242,5 @@
+         }
+         Some(Tokenizer {
++            ranges: merge_ranges(&merges),
+             merges,
+             byte_id,
+@@ -225,8 +254,10 @@
+     fn merge(&self, a: u32, b: u32) -> Option<(u32, u32)> {
+         let k = ((a as u64) << 32) | b as u64;
+-        self.merges
++        let slot = (a as usize).min(DIRECT);
++        let merges = &self.merges[self.ranges[slot]..self.ranges[slot + 1]];
++        merges
+             .binary_search_by_key(&k, |m| m.0)
+             .ok()
+-            .map(|i| (self.merges[i].1, self.merges[i].2))
++            .map(|i| (merges[i].1, merges[i].2))
+     }
+
+@@ -263,4 +294,5 @@
+     /// `encode` without added tokens: every character is text.
+     pub fn encode_plain(&self, text: &str, out: &mut Vec<u32>) {
++        let mut work = MergeWork::default();
+         let mut i = 0;
+         while i < text.len() {
+@@ -278,29 +310,59 @@
+                 }
+             }
+-            self.bpe(&text.as_bytes()[a..b], out);
++            self.bpe(&text.as_bytes()[a..b], out, &mut work);
+             i = b;
+         }
+     }
+
+-    fn bpe(&self, bytes: &[u8], out: &mut Vec<u32>) {
+-        let mut syms: Vec<u32> = bytes.iter().map(|&b| self.byte_id[b as usize]).collect();
+-        loop {
+-            let mut best: Option<(u32, usize, u32)> = None;
+-            for i in 0..syms.len().saturating_sub(1) {
+-                if let Some((r, z)) = self.merge(syms[i], syms[i + 1]) {
+-                    if best.map_or(true, |(br, _, _)| r < br) {
+-                        best = Some((r, i, z));
+-                    }
+-                }
+-            }
+-            match best {
+-                Some((_, i, z)) => {
+-                    syms[i] = z;
+-                    syms.remove(i + 1);
+-                }
+-                None => break,
+-            }
+-        }
+-        out.extend(syms);
++    fn bpe(&self, bytes: &[u8], out: &mut Vec<u32>, work: &mut MergeWork) {
++        if bytes.len() == 1 {
++            out.push(self.byte_id[bytes[0] as usize]);
++            return;
++        }
++        let MergeWork { nodes, queue } = work;
++        nodes.clear();
++        nodes.extend(bytes.iter().enumerate().map(|(i, &b)| Symbol {
++            id: self.byte_id[b as usize],
++            prev: i.saturating_sub(1),
++            next: i + 1,
++            rank: None,
++        }));
++        let update = |nodes: &mut [Symbol], queue: &mut BinaryHeap<_>, i: usize| {
++            let left = &nodes[i];
++            let pair = nodes
++                .get(left.next)
++                .and_then(|right| self.merge(left.id, right.id));
++            nodes[i].rank = pair.map(|(rank, merged)| {
++                queue.push(Reverse((rank, i, merged)));
++                rank
++            });
++        };
++        for i in 0..nodes.len().saturating_sub(1) {
++            update(nodes, queue, i);
++        }
++        while let Some(Reverse((rank, i, merged))) = queue.pop() {
++            // A neighbor may have changed since this pair was queued.
++            if nodes[i].rank != Some(rank) {
++                continue;
++            }
++            let right = nodes[i].next;
++            nodes[right].rank = None;
++            let next = nodes[right].next;
++            nodes[i].id = merged;
++            nodes[i].next = next;
++            if let Some(after) = nodes.get_mut(next) {
++                after.prev = i;
++            }
++            let prev = nodes[i].prev;
++            if i != 0 {
++                update(nodes, queue, prev);
++            }
++            update(nodes, queue, i);
++        }
++        let mut i = 0;
++        while i < nodes.len() {
++            out.push(nodes[i].id);
++            i = nodes[i].next;
++        }
+     }
+
+@@ -316,9 +378,10 @@
+
+     pub fn decode(&self, ids: &[u32]) -> String {
+-        let b: Vec<u8> = ids
+-            .iter()
+-            .flat_map(|&i| self.token_bytes(i).to_vec())
+-            .collect();
+-        String::from_utf8_lossy(&b).into_owned()
++        let mut bytes = Vec::with_capacity(ids.len());
++        for &id in ids {
++            bytes.extend_from_slice(self.token_bytes(id));
++        }
++        String::from_utf8(bytes)
++            .unwrap_or_else(|err| String::from_utf8_lossy(err.as_bytes()).into_owned())
+     }
+ }
+--- a/src/bonsai/runtime/mod.rs
++++ b/src/bonsai/runtime/mod.rs
+@@ -77,10 +77,10 @@
+ }
+
+-/// Drafts for the output so far (`seq`, which ends with the output): the source tokens that followed an
++/// Drafts from the sequence of matching keys for the user turn and output: the source tokens following an
+ /// occurrence of the last n word keys of `seq` (n = ngram_max down to ngram_min). Takes the first occurrence
+ /// that ends at or after `cursor` (where the previous draft's accepted part ended), else the first one.
+ /// With no such match for any n, the nearest one further behind (a cursor that ran ahead in repeated text).
+ /// Returns the draft and the source position it starts at.
+-fn lookup(src: &Source, seq: &[u32], keys: &[u64], sp: &Spec, limit: usize, cursor: usize) -> (Vec<u32>, usize) {
++fn lookup(src: &Source, seq: &[u64], sp: &Spec, limit: usize, cursor: usize) -> (Vec<u32>, usize) {
+     let k = sp.draft_max.min(limit).min(model::VMAX - 1);
+     if k == 0 {
+@@ -88,9 +88,8 @@
+     }
+     let mut pat = Vec::with_capacity(sp.ngram_max);
+-    for &id in seq.iter().rev().take(4 * sp.ngram_max) {
++    for &key in seq.iter().rev().take(4 * sp.ngram_max) {
+         if pat.len() == sp.ngram_max {
+             break;
+         }
+-        let key = keys.get(id as usize).copied().unwrap_or(0);
+         if key & 1 != 0 {
+             pat.push(key);
+@@ -283,6 +282,4 @@
+     /// Benchmarks only: keep decoding past EOS.
+     pub ignore_eos: bool,
+-    /// Draft matching key per vocabulary id (`token_key`), built on first use.
+-    keys: std::sync::OnceLock<std::sync::Arc<Vec<u64>>>,
+ }
+
+@@ -321,5 +318,4 @@
+             pending: None,
+             ignore_eos: false,
+-            keys: std::sync::OnceLock::new(),
+         })
+     }
+@@ -630,5 +626,5 @@
+                 Some(sp) => self.decode_spec(sp, &raw, &mut out, max_tokens, &mut st, &mut stream, &mut emit),
+                 None => {
+-                    self.decode_plain(next, &mut out, max_tokens, &mut stream, &mut emit, |_| false);
++                    self.decode_plain(next, &mut out, max_tokens, &mut stream, &mut emit, |_, _| false);
+                 }
+             }
+@@ -676,5 +672,5 @@
+     /// Draft source for a user turn: the tokens inside the first SOURCE_TAGS block (all of them if there is
+     /// none), fillers removed.
+-    fn draft_source(&self, user: &[u32], keys: &[u64]) -> Source {
++    fn draft_source(&self, user: &[u32]) -> Source {
+         let mut text = Vec::new();
+         let mut ends = Vec::with_capacity(user.len());
+@@ -708,5 +704,8 @@
+             .iter()
+             .enumerate()
+-            .filter_map(|(i, &id)| Some((keys.get(id as usize).copied().filter(|&k| k & 1 != 0)?, i)))
++            .filter_map(|(i, &id)| {
++                let key = token_key(self.tok.token_bytes(id));
++                (key & 1 != 0).then_some((key, i))
++            })
+             .collect();
+         Source { ids, words }
+@@ -729,19 +728,14 @@
+         let cost = self.gpu.verify_cost(self.text.cfg.hidden);
+         let mut pol = Policy::new(cost, sp.draft_max);
+-        let keys = self.keys.get_or_init(|| {
+-            std::sync::Arc::new((0..self.tok.vocab_len() as u32).map(|id| token_key(self.tok.token_bytes(id))).collect())
+-        });
+-        let keys = std::sync::Arc::clone(keys);
+-        let src = self.draft_source(user, &keys);
+-        let mut seq = user.to_vec();
+-        seq.extend_from_slice(out);
++        let src = self.draft_source(user);
++        let key = |tok: &Tokenizer, id: u32| token_key(tok.token_bytes(id));
++        let mut seq: Vec<u64> = user.iter().chain(out.iter()).map(|&id| key(&self.tok, id)).collect();
+         // where in `src` the last draft's accepted part ended; rounds in a row whose first draft token failed
+         // at source position .0 (a draft from there is not tried a third time)
+         let mut cursor = 0;
+         let mut failed = (usize::MAX, 0);
+-        let nl = |id: u32| keys.get(id as usize).is_some_and(|k| k & 2 != 0);
+-        let src_nl = src.ids.iter().any(|&id| nl(id));
++        let src_nl = src.ids.iter().any(|&id| self.tok.token_bytes(id).contains(&b'\n'));
+         // after a line break the source does not have, list markers or a new paragraph follow, not the draft
+-        let brk = |id: u32| nl(id) && !src_nl;
++        let brk = |key: u64| key & 2 != 0 && !src_nl;
+         let given_up = |f: (usize, usize), j: usize| f.0 == j && f.1 >= 2;
+         // realized tokens and table cost of recent verify rounds (decayed like the policy's counts)
+@@ -751,14 +745,14 @@
+                 return;
+             }
+-            let last = *seq.last().unwrap();
++            let last = *out.last().unwrap();
+             let left = max_tokens - out.len();
+             if rounds >= GIVE_UP_ROUNDS && got < KEEP_GAIN * spent {
+                 // Acceptance comes in bursts the estimate keeps chasing: plain for the rest of the request.
+-                self.decode_plain(last, out, max_tokens, stream, emit, |_| false);
++                self.decode_plain(last, out, max_tokens, stream, emit, |_, _| false);
+                 return;
+             }
+             let k = pol.choose(left - 1, KEEP_GAIN).0;
+-            let (mut draft, dpos) = lookup(&src, &seq, &keys, &Spec { draft_max: k, ..sp }, left - 1, cursor);
+-            if given_up(failed, dpos) || brk(last) {
++            let (mut draft, dpos) = lookup(&src, &seq, &Spec { draft_max: k, ..sp }, left - 1, cursor);
++            if given_up(failed, dpos) || brk(*seq.last().unwrap()) {
+                 draft.clear();
+             }
+@@ -768,10 +762,10 @@
+                 let (mut next_start, mut sh_pos, mut sh, mut sh_src): (usize, usize, Vec<u32>, usize) =
+                     (seq.len(), 0, Vec::new(), 0);
+-                let stop = |id: u32| {
+-                    seq.push(id);
++                let stop = |id: u32, tok: &Tokenizer| {
++                    seq.push(key(tok, id));
+                     let j = seq.len() - 1;
+                     if !sh.is_empty() && j >= sh_pos {
+                         let i = j - sh_pos;
+-                        if seq[j] != sh[i] {
++                        if id != sh[i] {
+                             pol.update(sh.len(), i);
+                             cursor = sh_src + i;
+@@ -786,11 +780,11 @@
+                     }
+                     if sh.is_empty() && seq.len() >= next_start {
+-                        (sh, sh_src) = lookup(&src, &seq, &keys, &sp, usize::MAX, cursor);
++                        (sh, sh_src) = lookup(&src, &seq, &sp, usize::MAX, cursor);
+                         sh_pos = seq.len();
+                         next_start = seq.len() + 1;
+                     }
+                     // switch back only when lookup has a draft for the next round
+-                    pol.choose(sp.draft_max, ENTER_GAIN).0 > 0 && !brk(id) && {
+-                        let (d, j) = lookup(&src, &seq, &keys, &sp, usize::MAX, cursor);
++                    pol.choose(sp.draft_max, ENTER_GAIN).0 > 0 && !brk(seq[j]) && {
++                        let (d, j) = lookup(&src, &seq, &sp, usize::MAX, cursor);
+                         !d.is_empty() && !given_up(failed, j)
+                     }
+@@ -798,5 +792,5 @@
+                 match self.decode_plain(last, out, max_tokens, stream, emit, stop) {
+                     Some(id) => {
+-                        seq.push(id);
++                        seq.push(key(&self.tok, id));
+                         st.switches += 1;
+                         continue;
+@@ -816,5 +810,5 @@
+                 failed = match (m, failed) {
+                     (0, (p, n)) if p == dpos => (p, n + 1),
+-                    (0, _) => (dpos, 1 + brk(pred[m]) as usize),
++                    (0, _) => (dpos, 1 + brk(key(&self.tok, pred[m])) as usize),
+                     _ => (usize::MAX, 0),
+                 };
+@@ -834,5 +828,5 @@
+                 }
+                 out.push(id);
+-                seq.push(id);
++                seq.push(key(&self.tok, id));
+                 emit(&stream.push(self.tok.token_bytes(id)));
+             }
+@@ -841,5 +835,5 @@
+
+     /// Plain greedy decoding with two steps in flight: step k reads its token from GPU ring slot k % 2 and
+-    /// writes the next to (k + 1) % 2, so there is no host round trip per token. `stop(id)` is called for every
++    /// writes the next to (k + 1) % 2, so there is no host round trip per token. `stop(id, tokenizer)` is called for every
+     /// emitted token; when it returns true the step in flight is drained and its token (emitted, not yet fed)
+     /// is returned. None: EOS or the token cap.
+@@ -851,5 +845,5 @@
+         stream: &mut Utf8Stream,
+         emit: &mut impl FnMut(&str),
+-        mut stop: impl FnMut(u32) -> bool,
++        mut stop: impl FnMut(u32, &Tokenizer) -> bool,
+     ) -> Option<u32> {
+         if out.len() >= max_tokens {
+@@ -886,5 +880,5 @@
+             emit(&stream.push(self.tok.token_bytes(id)));
+             let Some(c) = cur else { break };
+-            if stop(id) {
++            if stop(id, &self.tok) {
+                 c.wait();
+                 let id = self.text.ring(k + 1);

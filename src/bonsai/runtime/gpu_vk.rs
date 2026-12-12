@@ -29,6 +29,9 @@ pub const VERIFY_COST_SG16: [f64; 8] = [1.0, 1.39, 1.63, 2.08, 2.36, 2.58, 2.86,
 /// past 2 s; integrated graphics take about 0.6 s per 32 rows, and qmm3 tiles 32 rows, so smaller submissions cost
 /// little.
 pub const PREFILL_ROWS: usize = 32;
+pub const MAX_PREFILL_ROWS: usize = PREFILL_ROWS + 16;
+/// Spread short batches across more workgroups.
+pub const SMALL_ATTN_ROWS: usize = 16;
 
 /// All kernels as built, for identifying saved states made with other kernels.
 pub static KERNEL_BLOB: &[u8] = spv::ALL;
@@ -551,7 +554,7 @@ impl Gpu {
     }
 
     pub fn begin(&self) -> Cmd<'_> {
-        Cmd { gpu: self, ops: Vec::with_capacity(320), attn_ns: None, labels: profiling().then(Vec::new) }
+        Cmd { gpu: self, ops: Vec::with_capacity(320), labels: profiling().then(Vec::new) }
     }
 }
 
@@ -637,13 +640,6 @@ impl<'a> From<B<'a>> for Arg<'a> {
         Arg::Buf(b)
     }
 }
-fn copy<'a>(a: &Arg<'a>) -> Arg<'a> {
-    match a {
-        Arg::Buf(b) => Arg::Buf(*b),
-        Arg::U32(v) => Arg::U32(*v),
-    }
-}
-
 impl<'a> From<u32> for Arg<'a> {
     fn from(v: u32) -> Self {
         Arg::U32(v)
@@ -653,8 +649,6 @@ impl<'a> From<u32> for Arg<'a> {
 pub struct Cmd<'g> {
     gpu: &'g Gpu,
     ops: Vec<Op>,
-    /// Split count chosen for the last attn_split, for the attn_combine after it.
-    attn_ns: Option<u32>,
     /// Kernel labels per op when profiling.
     labels: Option<Vec<String>>,
 }
@@ -876,30 +870,6 @@ impl<'g> Cmd<'g> {
             Some(Arg::U32(v)) => *v as usize,
             _ => unreachable!("{name}: argument {i} is not a scalar"),
         };
-        // verify batches: 64-key attention chunks (as decode) instead of the prefill's 512, so the few query rows
-        // still spread over enough workgroups
-        if name == "attn_split" && groups.2 <= 16 && u(5) == 512 {
-            let n = u(4) + groups.2;
-            let ns = n.div_ceil(64);
-            self.attn_ns = Some(ns as u32);
-            let a: Vec<Arg> = args
-                .iter()
-                .enumerate()
-                .map(|(i, a)| match (i, a) {
-                    (5, _) => Arg::U32(64),
-                    (6, _) => Arg::U32(ns as u32),
-                    (_, Arg::Buf(b)) => Arg::Buf(*b),
-                    (_, Arg::U32(v)) => Arg::U32(*v),
-                })
-                .collect();
-            return self.dispatch(name, &a, (groups.0, ns, groups.2), threads);
-        }
-        if name == "attn_combine" {
-            if let Some(ns) = self.attn_ns.take() {
-                let a = [copy(&args[0]), copy(&args[1]), Arg::U32(ns), copy(&args[3])];
-                return self.dispatch(name, &a, groups, threads);
-            }
-        }
         // sg16: the qmvj kernels. Otherwise K = 2048: 2 subgroups x 4 rows per workgroup (as Metal); longer K (the
         // MLP down projection): 4 rows per workgroup with K split over 4 subgroups, which halves its latency
         let (name, groups) = match name {

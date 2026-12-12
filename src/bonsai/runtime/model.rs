@@ -6,14 +6,14 @@ use super::lora::{Group, Lora};
 use super::weights::Weights;
 
 /// Largest chunk of tokens one forward call takes; longer prompts are split.
-pub const TMAX: usize = 512;
+pub const TMAX: usize = gpu::MAX_PREFILL_ROWS;
 /// Largest speculative verify chunk (rows whose logits and GDN inputs are kept per layer).
-pub const VMAX: usize = 16;
+pub const VMAX: usize = 8;
 const ARGMAX_GROUPS: usize = 128;
 /// Rotation kernels handle this many values per threadgroup (kernels.metal CHUNK).
 const CHUNK: usize = 2048;
-/// Prefill attention splits keys into 512-wide chunks; ctx <= 4096 gives at most 8.
-const MAX_SPLITS: usize = 8;
+const SMALL_CHUNK: usize = 64;
+const PREFILL_CHUNK: usize = 512;
 
 /// Model sizes from config.json.
 #[derive(Debug, Clone)]
@@ -317,6 +317,7 @@ impl Text {
             .collect();
         gpu::write(&inv_freq, 0, &freqs);
         let logit_rows = VMAX;
+        let partials = (gpu::SMALL_ATTN_ROWS * ctx.div_ceil(SMALL_CHUNK)).max(TMAX * ctx.div_ceil(PREFILL_CHUNK));
         let f4 = |n: usize| gpu.buffer(n * 4);
         // buffers the host reads or writes every step
         let io = |n: usize| gpu.io_buffer(n * 4);
@@ -337,7 +338,7 @@ impl Text {
             pos: io(3 * TMAX),
             logits: f4(logit_rows * cfg.vocab),
             pv: f4(logit_rows * ARGMAX_GROUPS),
-            apart: f4(TMAX * cfg.heads * MAX_SPLITS * 258),
+            apart: f4(partials * cfg.heads * 258),
             pi: f4(logit_rows * ARGMAX_GROUPS),
             out: io(logit_rows),
             dtok: io(2),
@@ -845,7 +846,7 @@ impl Text {
                     );
                     // decode: 64-key chunks for parallelism; prefill: 512-key chunks to bound the partials
                     let n = st.len + t;
-                    let chunk = if t == 1 { 64 } else { 512 };
+                    let chunk = if t <= gpu::SMALL_ATTN_ROWS { SMALL_CHUNK } else { PREFILL_CHUNK };
                     let ns = n.div_ceil(chunk);
                     cmd.run(
                         "attn_split",
