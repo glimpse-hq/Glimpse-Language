@@ -76,22 +76,21 @@ fn token_key(bytes: &[u8]) -> u64 {
     (h & !3) | 1 | nl
 }
 
-/// Drafts for the output so far (`seq`, which ends with the output): the source tokens that followed an
+/// Drafts from the sequence of matching keys for the user turn and output: the source tokens following an
 /// occurrence of the last n word keys of `seq` (n = ngram_max down to ngram_min). Takes the first occurrence
 /// that ends at or after `cursor` (where the previous draft's accepted part ended), else the first one.
 /// With no such match for any n, the nearest one further behind (a cursor that ran ahead in repeated text).
 /// Returns the draft and the source position it starts at.
-fn lookup(src: &Source, seq: &[u32], keys: &[u64], sp: &Spec, limit: usize, cursor: usize) -> (Vec<u32>, usize) {
+fn lookup(src: &Source, seq: &[u64], sp: &Spec, limit: usize, cursor: usize) -> (Vec<u32>, usize) {
     let k = sp.draft_max.min(limit).min(model::VMAX - 1);
     if k == 0 {
         return (Vec::new(), cursor);
     }
     let mut pat = Vec::with_capacity(sp.ngram_max);
-    for &id in seq.iter().rev().take(4 * sp.ngram_max) {
+    for &key in seq.iter().rev().take(4 * sp.ngram_max) {
         if pat.len() == sp.ngram_max {
             break;
         }
-        let key = keys.get(id as usize).copied().unwrap_or(0);
         if key & 1 != 0 {
             pat.push(key);
         }
@@ -282,8 +281,6 @@ pub struct Model {
     pending: Option<(usize, usize)>,
     /// Benchmarks only: keep decoding past EOS.
     pub ignore_eos: bool,
-    /// Draft matching key per vocabulary id (`token_key`), built on first use.
-    keys: std::sync::OnceLock<std::sync::Arc<Vec<u64>>>,
 }
 
 impl Model {
@@ -320,7 +317,6 @@ impl Model {
             spec: Some(Spec::default()),
             pending: None,
             ignore_eos: false,
-            keys: std::sync::OnceLock::new(),
         })
     }
 
@@ -629,7 +625,7 @@ impl Model {
             match self.spec {
                 Some(sp) => self.decode_spec(sp, &raw, &mut out, max_tokens, &mut st, &mut stream, &mut emit),
                 None => {
-                    self.decode_plain(next, &mut out, max_tokens, &mut stream, &mut emit, |_| false);
+                    self.decode_plain(next, &mut out, max_tokens, &mut stream, &mut emit, |_, _| false);
                 }
             }
         }
@@ -675,7 +671,7 @@ impl Model {
 
     /// Draft source for a user turn: the tokens inside the first SOURCE_TAGS block (all of them if there is
     /// none), fillers removed.
-    fn draft_source(&self, user: &[u32], keys: &[u64]) -> Source {
+    fn draft_source(&self, user: &[u32]) -> Source {
         let mut text = Vec::new();
         let mut ends = Vec::with_capacity(user.len());
         for &id in user {
@@ -707,7 +703,10 @@ impl Model {
         let words = ids
             .iter()
             .enumerate()
-            .filter_map(|(i, &id)| Some((keys.get(id as usize).copied().filter(|&k| k & 1 != 0)?, i)))
+            .filter_map(|(i, &id)| {
+                let key = token_key(self.tok.token_bytes(id));
+                (key & 1 != 0).then_some((key, i))
+            })
             .collect();
         Source { ids, words }
     }
@@ -728,21 +727,16 @@ impl Model {
     ) {
         let cost = self.gpu.verify_cost(self.text.cfg.hidden);
         let mut pol = Policy::new(cost, sp.draft_max);
-        let keys = self.keys.get_or_init(|| {
-            std::sync::Arc::new((0..self.tok.vocab_len() as u32).map(|id| token_key(self.tok.token_bytes(id))).collect())
-        });
-        let keys = std::sync::Arc::clone(keys);
-        let src = self.draft_source(user, &keys);
-        let mut seq = user.to_vec();
-        seq.extend_from_slice(out);
+        let src = self.draft_source(user);
+        let key = |tok: &Tokenizer, id: u32| token_key(tok.token_bytes(id));
+        let mut seq: Vec<u64> = user.iter().chain(out.iter()).map(|&id| key(&self.tok, id)).collect();
         // where in `src` the last draft's accepted part ended; rounds in a row whose first draft token failed
         // at source position .0 (a draft from there is not tried a third time)
         let mut cursor = 0;
         let mut failed = (usize::MAX, 0);
-        let nl = |id: u32| keys.get(id as usize).is_some_and(|k| k & 2 != 0);
-        let src_nl = src.ids.iter().any(|&id| nl(id));
+        let src_nl = src.ids.iter().any(|&id| self.tok.token_bytes(id).contains(&b'\n'));
         // after a line break the source does not have, list markers or a new paragraph follow, not the draft
-        let brk = |id: u32| nl(id) && !src_nl;
+        let brk = |key: u64| key & 2 != 0 && !src_nl;
         let given_up = |f: (usize, usize), j: usize| f.0 == j && f.1 >= 2;
         // realized tokens and table cost of recent verify rounds (decayed like the policy's counts)
         let (mut got, mut spent, mut rounds) = (0.0, 0.0, 0);
@@ -750,16 +744,16 @@ impl Model {
             if ext::cancelled() {
                 return;
             }
-            let last = *seq.last().unwrap();
+            let last = *out.last().unwrap();
             let left = max_tokens - out.len();
             if rounds >= GIVE_UP_ROUNDS && got < KEEP_GAIN * spent {
                 // Acceptance comes in bursts the estimate keeps chasing: plain for the rest of the request.
-                self.decode_plain(last, out, max_tokens, stream, emit, |_| false);
+                self.decode_plain(last, out, max_tokens, stream, emit, |_, _| false);
                 return;
             }
             let k = pol.choose(left - 1, KEEP_GAIN).0;
-            let (mut draft, dpos) = lookup(&src, &seq, &keys, &Spec { draft_max: k, ..sp }, left - 1, cursor);
-            if given_up(failed, dpos) || brk(last) {
+            let (mut draft, dpos) = lookup(&src, &seq, &Spec { draft_max: k, ..sp }, left - 1, cursor);
+            if given_up(failed, dpos) || brk(*seq.last().unwrap()) {
                 draft.clear();
             }
             if draft.is_empty() {
@@ -767,12 +761,12 @@ impl Model {
                 // estimate, and speculation resumes once it clears the entry margin.
                 let (mut next_start, mut sh_pos, mut sh, mut sh_src): (usize, usize, Vec<u32>, usize) =
                     (seq.len(), 0, Vec::new(), 0);
-                let stop = |id: u32| {
-                    seq.push(id);
+                let stop = |id: u32, tok: &Tokenizer| {
+                    seq.push(key(tok, id));
                     let j = seq.len() - 1;
                     if !sh.is_empty() && j >= sh_pos {
                         let i = j - sh_pos;
-                        if seq[j] != sh[i] {
+                        if id != sh[i] {
                             pol.update(sh.len(), i);
                             cursor = sh_src + i;
                             sh.clear();
@@ -785,19 +779,19 @@ impl Model {
                         }
                     }
                     if sh.is_empty() && seq.len() >= next_start {
-                        (sh, sh_src) = lookup(&src, &seq, &keys, &sp, usize::MAX, cursor);
+                        (sh, sh_src) = lookup(&src, &seq, &sp, usize::MAX, cursor);
                         sh_pos = seq.len();
                         next_start = seq.len() + 1;
                     }
                     // switch back only when lookup has a draft for the next round
-                    pol.choose(sp.draft_max, ENTER_GAIN).0 > 0 && !brk(id) && {
-                        let (d, j) = lookup(&src, &seq, &keys, &sp, usize::MAX, cursor);
+                    pol.choose(sp.draft_max, ENTER_GAIN).0 > 0 && !brk(seq[j]) && {
+                        let (d, j) = lookup(&src, &seq, &sp, usize::MAX, cursor);
                         !d.is_empty() && !given_up(failed, j)
                     }
                 };
                 match self.decode_plain(last, out, max_tokens, stream, emit, stop) {
                     Some(id) => {
-                        seq.push(id);
+                        seq.push(key(&self.tok, id));
                         st.switches += 1;
                         continue;
                     }
@@ -815,7 +809,7 @@ impl Model {
                 cursor = dpos + m;
                 failed = match (m, failed) {
                     (0, (p, n)) if p == dpos => (p, n + 1),
-                    (0, _) => (dpos, 1 + brk(pred[m]) as usize),
+                    (0, _) => (dpos, 1 + brk(key(&self.tok, pred[m])) as usize),
                     _ => (usize::MAX, 0),
                 };
                 got = got * Policy::DECAY + (m + 1) as f64;
@@ -833,14 +827,14 @@ impl Model {
                     return;
                 }
                 out.push(id);
-                seq.push(id);
+                seq.push(key(&self.tok, id));
                 emit(&stream.push(self.tok.token_bytes(id)));
             }
         }
     }
 
     /// Plain greedy decoding with two steps in flight: step k reads its token from GPU ring slot k % 2 and
-    /// writes the next to (k + 1) % 2, so there is no host round trip per token. `stop(id)` is called for every
+    /// writes the next to (k + 1) % 2, so there is no host round trip per token. `stop(id, tokenizer)` is called for every
     /// emitted token; when it returns true the step in flight is drained and its token (emitted, not yet fed)
     /// is returned. None: EOS or the token cap.
     fn decode_plain(
@@ -850,7 +844,7 @@ impl Model {
         max_tokens: usize,
         stream: &mut Utf8Stream,
         emit: &mut impl FnMut(&str),
-        mut stop: impl FnMut(u32) -> bool,
+        mut stop: impl FnMut(u32, &Tokenizer) -> bool,
     ) -> Option<u32> {
         if out.len() >= max_tokens {
             return None;
@@ -885,7 +879,7 @@ impl Model {
             out.push(id);
             emit(&stream.push(self.tok.token_bytes(id)));
             let Some(c) = cur else { break };
-            if stop(id) {
+            if stop(id, &self.tok) {
                 c.wait();
                 let id = self.text.ring(k + 1);
                 if (EOS.contains(&id) && !self.ignore_eos) || out.len() >= max_tokens {
