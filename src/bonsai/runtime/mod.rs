@@ -50,7 +50,7 @@ impl Default for Spec {
         Spec {
             ngram_max: 3,
             ngram_min: 1,
-            draft_max: 7,
+            draft_max: model::VMAX - 1,
         }
     }
 }
@@ -348,7 +348,7 @@ impl Model {
             }
             // a remainder of up to 16 rows joins the chunk before it, keeping the matmuls on their T > 16 kernel
             let left = ids.len() - i;
-            let t = if left <= gpu::PREFILL_ROWS + 16 { left } else { gpu::PREFILL_ROWS }.min(TMAX);
+            let t = if left <= TMAX { left } else { gpu::PREFILL_ROWS };
             self.text.write_ids(&ids[i..i + t]);
             self.text.write_pos(&pos[i..i + t]);
             let wb = &self.w.buf;

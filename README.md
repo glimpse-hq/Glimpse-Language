@@ -100,4 +100,4 @@ cargo test --features bonsai
 BONSAI_MODEL_DIR=/path/to/2b cargo test --release --features bonsai --test bonsai_golden -- --ignored
 ```
 
-The golden test checks output against PrismML's MLX runtime. It deletes the model directory's `prefix-cache/`, so point it at a copy. Current copy: Glimpse-Lab `prefix-cache` at 73599f3.
+The golden test checks output against PrismML's MLX runtime. It deletes the model directory's `prefix-cache/`, so point it at a copy. The previous Glimpse-Lab base (`73599f3`) predates the Intel graphics changes in 0.4.1. Verify the generated diff before replacing the current runtime.

@@ -454,3 +454,158 @@
 -    }
 -}
 -
+--- a/src/bonsai/runtime/gpu.rs
++++ b/src/bonsai/runtime/gpu.rs
+@@ -19,7 +19,9 @@ pub const VERIFY_COST_2B: [f64; 8] = [1.0, 1.57, 2.1, 2.6, 2.6, 2.6, 2.65, 2.65]
+ pub const VERIFY_COST_4B: [f64; 8] = [1.0, 1.6, 2.15, 2.8, 2.85, 2.9, 2.95, 3.0];
+
+ /// Prompt tokens per prefill submission.
+-pub const PREFILL_ROWS: usize = super::model::TMAX;
++pub const PREFILL_ROWS: usize = 512;
++pub const MAX_PREFILL_ROWS: usize = PREFILL_ROWS;
++pub const SMALL_ATTN_ROWS: usize = 1;
+
+ /// All kernels as built, for identifying saved states made with other kernels.
+ pub static KERNEL_BLOB: &[u8] = METALLIB;
+--- a/src/bonsai/runtime/gpu_vk.rs
++++ b/src/bonsai/runtime/gpu_vk.rs
+@@ -29,6 +29,9 @@ pub const VERIFY_COST_SG16: [f64; 8] = [1.0, 1.39, 1.63, 2.08, 2.36, 2.58, 2.86,
+ /// past 2 s; integrated graphics take about 0.6 s per 32 rows, and qmm3 tiles 32 rows, so smaller submissions cost
+ /// little.
+ pub const PREFILL_ROWS: usize = 32;
++pub const MAX_PREFILL_ROWS: usize = PREFILL_ROWS + 16;
++/// Spread short batches across more workgroups.
++pub const SMALL_ATTN_ROWS: usize = 16;
+
+ /// All kernels as built, for identifying saved states made with other kernels.
+ pub static KERNEL_BLOB: &[u8] = spv::ALL;
+@@ -551,7 +554,7 @@ impl Gpu {
+     }
+
+     pub fn begin(&self) -> Cmd<'_> {
+-        Cmd { gpu: self, ops: Vec::with_capacity(320), attn_ns: None, labels: profiling().then(Vec::new) }
++        Cmd { gpu: self, ops: Vec::with_capacity(320), labels: profiling().then(Vec::new) }
+     }
+ }
+
+@@ -637,13 +640,6 @@ impl<'a> From<B<'a>> for Arg<'a> {
+         Arg::Buf(b)
+     }
+ }
+-fn copy<'a>(a: &Arg<'a>) -> Arg<'a> {
+-    match a {
+-        Arg::Buf(b) => Arg::Buf(*b),
+-        Arg::U32(v) => Arg::U32(*v),
+-    }
+-}
+-
+ impl<'a> From<u32> for Arg<'a> {
+     fn from(v: u32) -> Self {
+         Arg::U32(v)
+@@ -653,8 +649,6 @@ impl<'a> From<u32> for Arg<'a> {
+ pub struct Cmd<'g> {
+     gpu: &'g Gpu,
+     ops: Vec<Op>,
+-    /// Split count chosen for the last attn_split, for the attn_combine after it.
+-    attn_ns: Option<u32>,
+     /// Kernel labels per op when profiling.
+     labels: Option<Vec<String>>,
+ }
+@@ -876,30 +870,6 @@ impl<'g> Cmd<'g> {
+             Some(Arg::U32(v)) => *v as usize,
+             _ => unreachable!("{name}: argument {i} is not a scalar"),
+         };
+-        // verify batches: 64-key attention chunks (as decode) instead of the prefill's 512, so the few query rows
+-        // still spread over enough workgroups
+-        if name == "attn_split" && groups.2 <= 16 && u(5) == 512 {
+-            let n = u(4) + groups.2;
+-            let ns = n.div_ceil(64);
+-            self.attn_ns = Some(ns as u32);
+-            let a: Vec<Arg> = args
+-                .iter()
+-                .enumerate()
+-                .map(|(i, a)| match (i, a) {
+-                    (5, _) => Arg::U32(64),
+-                    (6, _) => Arg::U32(ns as u32),
+-                    (_, Arg::Buf(b)) => Arg::Buf(*b),
+-                    (_, Arg::U32(v)) => Arg::U32(*v),
+-                })
+-                .collect();
+-            return self.dispatch(name, &a, (groups.0, ns, groups.2), threads);
+-        }
+-        if name == "attn_combine" {
+-            if let Some(ns) = self.attn_ns.take() {
+-                let a = [copy(&args[0]), copy(&args[1]), Arg::U32(ns), copy(&args[3])];
+-                return self.dispatch(name, &a, groups, threads);
+-            }
+-        }
+         // sg16: the qmvj kernels. Otherwise K = 2048: 2 subgroups x 4 rows per workgroup (as Metal); longer K (the
+         // MLP down projection): 4 rows per workgroup with K split over 4 subgroups, which halves its latency
+         let (name, groups) = match name {
+--- a/src/bonsai/runtime/mod.rs
++++ b/src/bonsai/runtime/mod.rs
+@@ -50,7 +50,7 @@ impl Default for Spec {
+         Spec {
+             ngram_max: 3,
+             ngram_min: 1,
+-            draft_max: 7,
++            draft_max: model::VMAX - 1,
+         }
+     }
+ }
+@@ -348,7 +348,7 @@ impl Model {
+             }
+             // a remainder of up to 16 rows joins the chunk before it, keeping the matmuls on their T > 16 kernel
+             let left = ids.len() - i;
+-            let t = if left <= gpu::PREFILL_ROWS + 16 { left } else { gpu::PREFILL_ROWS }.min(TMAX);
++            let t = if left <= TMAX { left } else { gpu::PREFILL_ROWS };
+             self.text.write_ids(&ids[i..i + t]);
+             self.text.write_pos(&pos[i..i + t]);
+             let wb = &self.w.buf;
+--- a/src/bonsai/runtime/model.rs
++++ b/src/bonsai/runtime/model.rs
+@@ -6,14 +6,14 @@ use super::lora::{Group, Lora};
+ use super::weights::Weights;
+
+ /// Largest chunk of tokens one forward call takes; longer prompts are split.
+-pub const TMAX: usize = 512;
++pub const TMAX: usize = gpu::MAX_PREFILL_ROWS;
+ /// Largest speculative verify chunk (rows whose logits and GDN inputs are kept per layer).
+-pub const VMAX: usize = 16;
++pub const VMAX: usize = 8;
+ const ARGMAX_GROUPS: usize = 128;
+ /// Rotation kernels handle this many values per threadgroup (kernels.metal CHUNK).
+ const CHUNK: usize = 2048;
+-/// Prefill attention splits keys into 512-wide chunks; ctx <= 4096 gives at most 8.
+-const MAX_SPLITS: usize = 8;
++const SMALL_CHUNK: usize = 64;
++const PREFILL_CHUNK: usize = 512;
+
+ /// Model sizes from config.json.
+ #[derive(Debug, Clone)]
+@@ -317,6 +317,7 @@ impl Text {
+             .collect();
+         gpu::write(&inv_freq, 0, &freqs);
+         let logit_rows = VMAX;
++        let partials = (gpu::SMALL_ATTN_ROWS * ctx.div_ceil(SMALL_CHUNK)).max(TMAX * ctx.div_ceil(PREFILL_CHUNK));
+         let f4 = |n: usize| gpu.buffer(n * 4);
+         // buffers the host reads or writes every step
+         let io = |n: usize| gpu.io_buffer(n * 4);
+@@ -337,7 +338,7 @@ impl Text {
+             pos: io(3 * TMAX),
+             logits: f4(logit_rows * cfg.vocab),
+             pv: f4(logit_rows * ARGMAX_GROUPS),
+-            apart: f4(TMAX * cfg.heads * MAX_SPLITS * 258),
++            apart: f4(partials * cfg.heads * 258),
+             pi: f4(logit_rows * ARGMAX_GROUPS),
+             out: io(logit_rows),
+             dtok: io(2),
+@@ -845,7 +846,7 @@ impl Text {
+                     );
+                     // decode: 64-key chunks for parallelism; prefill: 512-key chunks to bound the partials
+                     let n = st.len + t;
+-                    let chunk = if t == 1 { 64 } else { 512 };
++                    let chunk = if t <= gpu::SMALL_ATTN_ROWS { SMALL_CHUNK } else { PREFILL_CHUNK };
+                     let ns = n.div_ceil(chunk);
+                     cmd.run(
+                         "attn_split",
