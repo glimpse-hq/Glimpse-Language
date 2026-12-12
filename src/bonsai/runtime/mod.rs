@@ -446,7 +446,10 @@ impl Model {
             return 0;
         }
         let hit = self.prefixes.iter().position(|p| p.ids == prefix && p.adapter == self.adapter);
-        let hit = hit.map(|i| self.prefixes.remove(i)).or_else(|| self.load_prefix(prefix));
+        let hit = hit.map(|i| self.prefixes.remove(i)).or_else(|| {
+            self.prefixes.truncate(PREFIX_SLOTS - 1);
+            self.load_prefix(prefix)
+        });
         if let Some(p) = hit {
             let mut cmd = self.gpu.begin();
             self.text.encode_copy_state(&mut cmd, &p.snap, &self.text.state);
@@ -467,7 +470,6 @@ impl Model {
         let p = Prefix { ids: prefix.to_vec(), adapter: self.adapter, snap };
         self.save_prefix(&p);
         self.prefixes.insert(0, p);
-        self.prefixes.truncate(PREFIX_SLOTS);
         0
     }
 
