@@ -682,3 +682,182 @@
 -        let next = self.prefill(&raw, &pos);
 +        let next = self.prefill(&raw, &pos, true);
          st.prefill_s = tp.elapsed().as_secs_f64();
+--- a/src/bonsai/runtime/tokenizer.rs
++++ b/src/bonsai/runtime/tokenizer.rs
+@@ -2,8 +2,23 @@
+ //! input is assumed to be NFC already, which macOS and Windows text input is in practice.
+
+-use std::collections::HashMap;
++use std::cmp::Reverse;
++use std::collections::{BinaryHeap, HashMap};
+ use std::path::Path;
+
++struct Symbol {
++    id: u32,
++    prev: usize,
++    next: usize,
++    rank: Option<u32>,
++}
++
++#[derive(Default)]
++struct MergeWork {
++    nodes: Vec<Symbol>,
++    queue: BinaryHeap<Reverse<(u32, usize, u32)>>, // rank, left position, merged id
++}
++
+ pub struct Tokenizer {
++    ranges: Vec<usize>,
+     merges: Vec<(u64, u32, u32)>, // sorted (left << 32 | right, rank, merged id)
+     byte_id: [u32; 256],
+@@ -36,4 +51,16 @@
+     }
+     map
++}
++
++// Index common left tokens directly and keep one sorted tail for the rest.
++const DIRECT: usize = 1024;
++
++fn merge_ranges(merges: &[(u64, u32, u32)]) -> Vec<usize> {
++    let mut ranges = Vec::with_capacity(DIRECT + 2);
++    for id in 0..=DIRECT {
++        ranges.push(merges.partition_point(|m| m.0 < (id as u64) << 32));
++    }
++    ranges.push(merges.len());
++    ranges
+ }
+
+@@ -126,4 +153,5 @@
+         }
+         Ok(Tokenizer {
++            ranges: merge_ranges(&merges),
+             merges,
+             byte_id,
+@@ -193,5 +221,5 @@
+             .collect();
+         let blob = rd(&mut p, nb)?.to_vec();
+-        let merges = rd(&mut p, nm * 16)?
++        let merges: Vec<_> = rd(&mut p, nm * 16)?
+             .chunks_exact(16)
+             .map(|c| {
+@@ -214,4 +242,5 @@
+         }
+         Some(Tokenizer {
++            ranges: merge_ranges(&merges),
+             merges,
+             byte_id,
+@@ -225,8 +254,10 @@
+     fn merge(&self, a: u32, b: u32) -> Option<(u32, u32)> {
+         let k = ((a as u64) << 32) | b as u64;
+-        self.merges
++        let slot = (a as usize).min(DIRECT);
++        let merges = &self.merges[self.ranges[slot]..self.ranges[slot + 1]];
++        merges
+             .binary_search_by_key(&k, |m| m.0)
+             .ok()
+-            .map(|i| (self.merges[i].1, self.merges[i].2))
++            .map(|i| (merges[i].1, merges[i].2))
+     }
+
+@@ -263,4 +294,5 @@
+     /// `encode` without added tokens: every character is text.
+     pub fn encode_plain(&self, text: &str, out: &mut Vec<u32>) {
++        let mut work = MergeWork::default();
+         let mut i = 0;
+         while i < text.len() {
+@@ -278,29 +310,59 @@
+                 }
+             }
+-            self.bpe(&text.as_bytes()[a..b], out);
++            self.bpe(&text.as_bytes()[a..b], out, &mut work);
+             i = b;
+         }
+     }
+
+-    fn bpe(&self, bytes: &[u8], out: &mut Vec<u32>) {
+-        let mut syms: Vec<u32> = bytes.iter().map(|&b| self.byte_id[b as usize]).collect();
+-        loop {
+-            let mut best: Option<(u32, usize, u32)> = None;
+-            for i in 0..syms.len().saturating_sub(1) {
+-                if let Some((r, z)) = self.merge(syms[i], syms[i + 1]) {
+-                    if best.map_or(true, |(br, _, _)| r < br) {
+-                        best = Some((r, i, z));
+-                    }
+-                }
+-            }
+-            match best {
+-                Some((_, i, z)) => {
+-                    syms[i] = z;
+-                    syms.remove(i + 1);
+-                }
+-                None => break,
+-            }
+-        }
+-        out.extend(syms);
++    fn bpe(&self, bytes: &[u8], out: &mut Vec<u32>, work: &mut MergeWork) {
++        if bytes.len() == 1 {
++            out.push(self.byte_id[bytes[0] as usize]);
++            return;
++        }
++        let MergeWork { nodes, queue } = work;
++        nodes.clear();
++        nodes.extend(bytes.iter().enumerate().map(|(i, &b)| Symbol {
++            id: self.byte_id[b as usize],
++            prev: i.saturating_sub(1),
++            next: i + 1,
++            rank: None,
++        }));
++        let update = |nodes: &mut [Symbol], queue: &mut BinaryHeap<_>, i: usize| {
++            let left = &nodes[i];
++            let pair = nodes
++                .get(left.next)
++                .and_then(|right| self.merge(left.id, right.id));
++            nodes[i].rank = pair.map(|(rank, merged)| {
++                queue.push(Reverse((rank, i, merged)));
++                rank
++            });
++        };
++        for i in 0..nodes.len().saturating_sub(1) {
++            update(nodes, queue, i);
++        }
++        while let Some(Reverse((rank, i, merged))) = queue.pop() {
++            // A neighbor may have changed since this pair was queued.
++            if nodes[i].rank != Some(rank) {
++                continue;
++            }
++            let right = nodes[i].next;
++            nodes[right].rank = None;
++            let next = nodes[right].next;
++            nodes[i].id = merged;
++            nodes[i].next = next;
++            if let Some(after) = nodes.get_mut(next) {
++                after.prev = i;
++            }
++            let prev = nodes[i].prev;
++            if i != 0 {
++                update(nodes, queue, prev);
++            }
++            update(nodes, queue, i);
++        }
++        let mut i = 0;
++        while i < nodes.len() {
++            out.push(nodes[i].id);
++            i = nodes[i].next;
++        }
+     }
+
+@@ -316,9 +378,10 @@
+
+     pub fn decode(&self, ids: &[u32]) -> String {
+-        let b: Vec<u8> = ids
+-            .iter()
+-            .flat_map(|&i| self.token_bytes(i).to_vec())
+-            .collect();
+-        String::from_utf8_lossy(&b).into_owned()
++        let mut bytes = Vec::with_capacity(ids.len());
++        for &id in ids {
++            bytes.extend_from_slice(self.token_bytes(id));
++        }
++        String::from_utf8(bytes)
++            .unwrap_or_else(|err| String::from_utf8_lossy(err.as_bytes()).into_owned())
+     }
+ }
