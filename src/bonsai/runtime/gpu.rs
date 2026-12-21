@@ -14,7 +14,7 @@ type CmdBuf = Retained<ProtocolObject<dyn MTLCommandBuffer>>;
 
 pub static METALLIB: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/kernels.metallib"));
 /// Verify cost in decode steps for T = 1..=8 rows (the last token plus T - 1 drafts), accept included
-/// (`bonsai --verify-bench`, results/rust.md "Optimization 2"). T = 2, 3 use qmvr, T >= 4 the MMA kernel.
+/// as measured on an M2 Pro. T = 2, 3 use qmvr, T >= 4 the MMA kernel.
 pub const VERIFY_COST_2B: [f64; 8] = [1.0, 1.57, 2.1, 2.6, 2.6, 2.6, 2.65, 2.65];
 pub const VERIFY_COST_4B: [f64; 8] = [1.0, 1.6, 2.15, 2.8, 2.85, 2.9, 2.95, 3.0];
 
@@ -25,6 +25,15 @@ pub const SMALL_ATTN_ROWS: usize = 1;
 
 /// All kernels as built, for identifying saved states made with other kernels.
 pub static KERNEL_BLOB: &[u8] = METALLIB;
+
+/// The weights file's host mapping (pointer, length).
+pub struct Mapping(*mut c_void, usize);
+
+impl Drop for Mapping {
+    fn drop(&mut self) {
+        unsafe { libc::munmap(self.0, self.1) };
+    }
+}
 
 pub struct Gpu {
     pub device: Retained<ProtocolObject<dyn MTLDevice>>,
@@ -95,8 +104,8 @@ impl Gpu {
     }
 
     /// Maps `path` and wraps it as one zero-copy buffer. `regions` (file offset, bytes) stay where they are.
-    /// Returns the buffer and the mapping (pointer, length).
-    pub fn map_weights(&self, path: &std::path::Path, _regions: &mut [(usize, usize)]) -> Result<(Buffer, *const u8, usize), String> {
+    /// Returns the buffer and the mapping, which must outlive it.
+    pub fn map_weights(&self, path: &std::path::Path, _regions: &mut [(usize, usize)]) -> Result<(Buffer, Mapping), String> {
         use std::os::fd::AsRawFd;
         let f = std::fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
         let len = f.metadata().map_err(|e| e.to_string())?.len() as usize;
@@ -107,7 +116,7 @@ impl Gpu {
             return Err("mmap failed".into());
         }
         let buf = unsafe { self.buffer_no_copy(ptr, map_len) };
-        Ok((buf, ptr as *const u8, len))
+        Ok((buf, Mapping(ptr, map_len)))
     }
 
     pub fn begin(&self) -> Cmd<'_> {
@@ -176,8 +185,7 @@ impl<'g> Cmd<'g> {
         threads: (usize, usize, usize),
     ) {
         let enc = self.enc.as_ref().unwrap();
-        let p = &self.gpu.pipes[name];
-        enc.setComputePipelineState(p);
+        enc.setComputePipelineState(&self.gpu.pipes[name]);
         for (i, a) in args.iter().enumerate() {
             unsafe {
                 match a {
@@ -202,58 +210,6 @@ impl<'g> Cmd<'g> {
                 depth: threads.2,
             },
         );
-        if profiling() {
-            // Time 20 more repeats of this dispatch alone so launch overhead amortizes (results are garbage).
-            self.enc.take().unwrap().endEncoding();
-            self.cb.commit();
-            self.cb.waitUntilCompleted();
-            self.cb = self.gpu.queue.commandBuffer().unwrap();
-            let enc = self.cb.computeCommandEncoder().unwrap();
-            enc.setComputePipelineState(p);
-            for (i, a) in args.iter().enumerate() {
-                unsafe {
-                    match a {
-                        Arg::Buf(B(b, off)) => enc.setBuffer_offset_atIndex(Some(b), *off, i),
-                        Arg::U32(v) => enc.setBytes_length_atIndex(
-                            NonNull::new(v as *const u32 as *mut c_void).unwrap(),
-                            4,
-                            i,
-                        ),
-                    }
-                }
-            }
-            for _ in 0..20 {
-                enc.dispatchThreadgroups_threadsPerThreadgroup(
-                    MTLSize {
-                        width: groups.0,
-                        height: groups.1,
-                        depth: groups.2,
-                    },
-                    MTLSize {
-                        width: threads.0,
-                        height: threads.1,
-                        depth: threads.2,
-                    },
-                );
-            }
-            self.enc = Some(enc);
-            self.enc.take().unwrap().endEncoding();
-            self.cb.commit();
-            self.cb.waitUntilCompleted();
-            let (a, b): (f64, f64) = unsafe {
-                (
-                    objc2::msg_send![&*self.cb, GPUStartTime],
-                    objc2::msg_send![&*self.cb, GPUEndTime],
-                )
-            };
-            let dt = (b - a) / 20.0;
-            let mut p = PROFILE.lock().unwrap();
-            let e = p.entry(name.to_string()).or_insert((0.0, 0));
-            e.0 += dt;
-            e.1 += 1;
-            self.cb = self.gpu.queue.commandBuffer().unwrap();
-            self.enc = Some(self.cb.computeCommandEncoder().unwrap());
-        }
     }
 
     pub fn copy(&mut self, src: B, dst: B, bytes: usize) {
@@ -281,50 +237,6 @@ impl<'g> Cmd<'g> {
     pub fn finish(self) {
         self.commit().wait();
     }
-}
-
-static PROFILE: std::sync::Mutex<Vec<(String, (f64, usize))>> = std::sync::Mutex::new(Vec::new());
-fn profiling() -> bool {
-    static P: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *P.get_or_init(|| std::env::var_os("BONSAI_PROFILE").is_some())
-}
-trait Entry {
-    fn entry(&mut self, k: String) -> Entr<'_>;
-}
-pub struct Entr<'a>(&'a mut (f64, usize));
-impl<'a> Entr<'a> {
-    fn or_insert(self, _: (f64, usize)) -> &'a mut (f64, usize) {
-        self.0
-    }
-}
-impl Entry for Vec<(String, (f64, usize))> {
-    fn entry(&mut self, k: String) -> Entr<'_> {
-        let i = match self.iter().position(|(n, _)| *n == k) {
-            Some(i) => i,
-            None => {
-                self.push((k, (0.0, 0)));
-                self.len() - 1
-            }
-        };
-        Entr(&mut self[i].1)
-    }
-}
-/// Per-kernel GPU time totals when BONSAI_PROFILE is set (each dispatch then runs alone).
-pub fn profile_report() {
-    if !profiling() {
-        return;
-    }
-    let mut p = PROFILE.lock().unwrap();
-    let total: f64 = p.iter().map(|(_, v)| v.0).sum();
-    for (k, (t, n)) in p.iter() {
-        eprintln!(
-            "{k:20} {:9.3} ms total {:7.1} us/call x{n} {:5.1}%",
-            t * 1e3,
-            t * 1e6 / *n as f64,
-            t / total * 100.0
-        );
-    }
-    p.clear();
 }
 
 pub struct Pending(CmdBuf);

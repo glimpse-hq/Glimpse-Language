@@ -1,6 +1,6 @@
 //! LoRA adapters applied at load time next to the unchanged ternary base:
 //! y = base(x) + (x @ A.T) @ B.T on each packed linear's ordinary (unrotated) input, fp16 A and B.
-//! Accepts Glimpse-Lab's export (g1/bonsai/train.py `export_coreml`: `model.layers.N.<mod>.lora_A` [r, in], `.lora_B` [out, r],
+//! Accepts Glimpse-Lab's export (`model.layers.N.<mod>.lora_A` [r, in], `.lora_B` [out, r],
 //! alpha / r already in B) and PEFT adapters (`...layers.N.<mod>.lora_A.weight`, alpha / r from the
 //! adapter_config.json next to the file). A of linears that share an input are stacked into one matrix.
 
@@ -15,7 +15,6 @@ use std::path::Path;
 pub struct Group {
     /// Stacked A, fp16 [members * r, k].
     pub a: usize,
-    pub k: usize,
     pub r: usize,
     /// Per member: B fp16 [rows of that linear, r].
     pub b: Vec<usize>,
@@ -32,8 +31,6 @@ pub struct Lora {
     /// Per layer: mixer input, mixer output, MLP input, MLP down (Text::linears order).
     pub groups: Vec<[Option<Group>; 4]>,
     pub max_rows: usize,
-    pub rank: usize,
-    pub linears: usize,
 }
 
 struct T {
@@ -151,7 +148,7 @@ pub fn load(path: &Path, scale: f32, text: &Text, gpu: &Gpu) -> Result<Lora, Str
                     None => push(&mut std::iter::repeat_n(0.0, p.1 * r)),
                 })
                 .collect();
-            let g = Group { a, k, r, b };
+            let g = Group { a, r, b };
             max_rows = max_rows.max(g.rows());
             gs[gi] = Some(g);
         }
@@ -170,5 +167,5 @@ pub fn load(path: &Path, scale: f32, text: &Text, gpu: &Gpu) -> Result<Lora, Str
     let buf = gpu.buffer(halfs.len() * 2);
     let bytes: Vec<u8> = halfs.iter().flat_map(|h| h.to_le_bytes()).collect();
     gpu::write(&buf, 0, &bytes);
-    Ok(Lora { buf, groups, max_rows, rank, linears: used })
+    Ok(Lora { buf, groups, max_rows })
 }

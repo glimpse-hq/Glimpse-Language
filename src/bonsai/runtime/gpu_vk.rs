@@ -361,6 +361,9 @@ struct Pipe {
     layout: vk::PipelineLayout,
 }
 
+/// Stands in for the Metal backend's file mapping: uploaded weights keep none.
+pub struct Mapping;
+
 pub struct Gpu {
     sh: Arc<Shared>,
     pipes: HashMap<&'static str, Pipe>,
@@ -504,8 +507,8 @@ impl Gpu {
     }
 
     /// Uploads `path` into one device buffer. Each region (file offset, bytes) moves to a 256-byte aligned
-    /// offset, written back into `regions`. Returns the buffer; there is no host mapping.
-    pub fn map_weights(&self, path: &Path, regions: &mut [(usize, usize)]) -> Result<(Buffer, *const u8, usize), String> {
+    /// offset, written back into `regions`. Returns the buffer; there is no host mapping to keep.
+    pub fn map_weights(&self, path: &Path, regions: &mut [(usize, usize)]) -> Result<(Buffer, Mapping), String> {
         use std::io::{Read, Seek, SeekFrom};
         let mut order: Vec<usize> = (0..regions.len()).collect();
         order.sort_by_key(|&i| regions[i].0);
@@ -550,7 +553,7 @@ impl Gpu {
         for (i, r) in regions.iter_mut().enumerate() {
             r.0 = dst[i];
         }
-        Ok((buf, std::ptr::null(), 0))
+        Ok((buf, Mapping))
     }
 
     pub fn begin(&self) -> Cmd<'_> {

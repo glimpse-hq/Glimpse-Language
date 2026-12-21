@@ -178,8 +178,6 @@ pub struct State {
     pub cap: usize,
     /// Tokens in the KV cache.
     pub len: usize,
-    /// Next mrope position.
-    pub pos: i32,
 }
 
 struct Scratch {
@@ -258,7 +256,6 @@ impl State {
             vc: gpu.buffer(n_attn * ctx * cfg.kv_width() * 4),
             cap: ctx,
             len: 0,
-            pos: 0,
         }
     }
 }
@@ -394,20 +391,10 @@ impl Text {
         });
     }
 
-    /// (adapted linears, rank) of the installed adapter.
-    pub fn lora_info(&self) -> Option<(usize, usize)> {
-        self.lora.as_ref().map(|l| (l.lora.linears, l.lora.rank))
-    }
-
     pub fn reset(&mut self) {
         self.state.len = 0;
-        self.state.pos = 0;
         gpu::zero(&self.state.gdn, self.n_gdn * self.cfg.gdn_state() * 4);
         gpu::zero(&self.state.conv, self.n_gdn * self.cfg.conv_state() * 4);
-    }
-
-    pub fn hidden(&self) -> &Buffer {
-        &self.s.h
     }
 
     pub fn write_ids(&self, ids: &[u32]) {
@@ -417,14 +404,11 @@ impl Text {
         }
     }
 
-    /// Positions [3][T] for the chunk; text tokens use the same position in all three rows.
-    pub fn write_pos(&self, pos: &[[i32; 3]]) {
-        let t = pos.len();
+    /// Positions of the next `t` tokens. The kernels take mrope rows [3][T], all the same for text.
+    pub fn write_pos(&self, t: usize) {
         let p = contents::<i32>(&self.s.pos);
-        for (i, ps) in pos.iter().enumerate() {
-            for r in 0..3 {
-                unsafe { *p.add(r * t + i) = ps[r] };
-            }
+        for i in 0..3 * t {
+            unsafe { *p.add(i) = (self.state.len + i % t) as i32 };
         }
     }
 
@@ -657,7 +641,7 @@ impl Text {
     }
 
     /// Encodes the layers for `t` rows already in `h`. `verify` keeps GDN inputs per layer and writes
-    /// candidate states to scratch so `accept` can commit any prefix.
+    /// candidate states to scratch so `encode_accept` can commit any prefix.
     pub fn encode_layers(&self, cmd: &mut Cmd, wb: &Buffer, t: usize, verify: bool) {
         self.encode_layers_at(cmd, wb, t, verify, B(&self.s.pos, 0));
     }
@@ -984,18 +968,10 @@ impl Text {
         (0..n).map(|i| unsafe { *p.add(i) }).collect()
     }
 
-    pub fn logits(&self, row: usize) -> Vec<f32> {
-        let v = self.cfg.vocab;
-        gpu::read(&self.s.logits, row * v * 4, v * 4)
-            .chunks_exact(4)
-            .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
-            .collect()
-    }
-
     /// Encodes one decode step that reads its token from ring slot `k % 2` and writes the next token to
     /// slot `(k + 1) % 2`, so steps can be queued without a host round trip.
     pub fn encode_step(&mut self, cmd: &mut Cmd, wb: &Buffer, k: usize) {
-        let p = self.state.pos;
+        let p = self.state.len as i32;
         let dp = contents::<i32>(&self.s.dpos);
         for r in 0..3 {
             unsafe { *dp.add((k % 2) * 3 + r) = p };
@@ -1005,7 +981,6 @@ impl Text {
         self.encode_layers_at(cmd, wb, 1, false, B(&self.s.dpos, (k % 2) * 12));
         self.encode_head_to(cmd, wb, 0, 1, B(&self.s.dtok, b));
         self.state.len += 1;
-        self.state.pos += 1;
     }
 
     pub fn ring(&self, k: usize) -> u32 {
@@ -1060,7 +1035,6 @@ impl Text {
             }
         }
         self.state.len += n;
-        self.state.pos += n as i32;
     }
 
     /// GPU copy of the whole state (used length of the KV cache only).
@@ -1091,84 +1065,5 @@ impl Text {
             (&s.kc, kv),
             (&s.vc, kv),
         ]
-    }
-}
-
-impl Text {
-    /// Microbenchmark of the matvec kernels on the head and an MLP matrix (GB/s of weight bytes).
-    pub fn bench_qmv(
-        &self,
-        gpu: &Gpu,
-        wb: &Buffer,
-        kernel: &str,
-        rows_per_tg: usize,
-        threads: usize,
-    ) {
-        let (qkv, z, out) = match &self.layers[0].mixer {
-            Mixer::Gdn { qkv, z, out, .. } => (*qkv, *z, *out),
-            _ => unreachable!(),
-        };
-        let q = match &self.layers[3].mixer {
-            Mixer::Attn { q, .. } => *q,
-            _ => unreachable!(),
-        };
-        for (name, l) in [
-            ("head", self.embed),
-            ("qkv", qkv),
-            ("z", z),
-            ("out", out),
-            ("q", q),
-            ("gate", self.layers[0].gate),
-            ("down", self.layers[0].down),
-            (
-                "kproj",
-                match &self.layers[3].mixer {
-                    Mixer::Attn { k, .. } => *k,
-                    _ => unreachable!(),
-                },
-            ),
-        ] {
-            if name == "head" && std::env::var_os("BONSAI_KGY").is_some() {
-                continue;
-            }
-            let bytes = l.o * l.k / 4 + l.o * l.k / 128 * 2;
-            let reps = (2_000_000_000 / bytes).clamp(5, 2000);
-            let run = |n: usize| {
-                let mut cmd = gpu.begin();
-                for _ in 0..n {
-                    let kt: u32 = std::env::var("BONSAI_KT").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
-                    let mut args: Vec<Arg> = vec![
-                        B(wb, l.w).into(),
-                        B(wb, l.s).into(),
-                        B(&self.s.xr, 0).into(),
-                        B(&self.s.logits, 0).into(),
-                        (l.k as u32).into(),
-                        (l.o as u32).into(),
-                        0u32.into(),
-                    ];
-                    if kt > 0 {
-                        args.extend([kt.into(), B(&self.s.xr, 0).into(), B(&self.s.xr, 0).into(), 0u32.into(), 0u32.into()]);
-                    } else {
-                        args.extend([B(&self.s.xr, 0).into(), B(&self.s.xr, 0).into(), 0u32.into()]);
-                    }
-                    let gy: usize = std::env::var("BONSAI_KGY").ok().and_then(|v| v.parse().ok()).unwrap_or(1);
-                    cmd.run(kernel, &args, (l.o / rows_per_tg, gy, 1), (threads, 1, 1));
-                }
-                let t = std::time::Instant::now();
-                cmd.finish();
-                t.elapsed().as_secs_f64()
-            };
-            run(3);
-            let t = std::time::Instant::now();
-            run(reps);
-            let dt = t.elapsed().as_secs_f64() / reps as f64;
-            eprintln!(
-                "{kernel} {name:6} {}x{} {:7.1} us  {:6.1} GB/s",
-                l.o,
-                l.k,
-                dt * 1e6,
-                bytes as f64 / dt / 1e9
-            );
-        }
     }
 }

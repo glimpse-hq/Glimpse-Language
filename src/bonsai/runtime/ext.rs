@@ -41,7 +41,7 @@ fn with_cancel<R>(flag: Option<&AtomicBool>, f: impl FnOnce() -> R) -> R {
     f()
 }
 
-/// A turn laid out as `Model::generate` builds it: `text` trimmed between the template's markers. Only the
+/// `text`, trimmed, between the template's markers. Only the
 /// markers become control tokens; `<|im_end|>` typed inside `text` stays text.
 fn encode_turn(tok: &Tokenizer, open: &str, text: &str, close: &str) -> Vec<u32> {
     let mut ids = tok.encode(open);
@@ -122,7 +122,7 @@ impl Model {
         let ids = if system.trim().is_empty() {
             Vec::new()
         } else {
-            let (open, close) = self.template.system;
+            let (open, close) = QWEN35.system;
             encode_turn(&self.tok, open, system, close)
         };
         let context = self.text.ctx;
@@ -193,7 +193,7 @@ impl Model {
     ) -> Result<Run, RunError> {
         let t0 = Instant::now();
         let prefix = self.start_system(system, save_prompt, true)?;
-        let t = &self.template;
+        let t = &QWEN35;
         let raw = encode_turn(&self.tok, t.user.0, user, &format!("{}{}", t.user.1, t.assistant));
         let context = self.text.ctx;
         let used = prefix + raw.len();
@@ -248,7 +248,6 @@ impl Idle {
             w: self.w,
             text,
             tok: self.tok,
-            template: QWEN35,
             prefixes: self.prefixes,
             adapter: self.adapter,
             prefix_dir: self.prefix_dir,

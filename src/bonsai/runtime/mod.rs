@@ -22,8 +22,7 @@ use weights::Weights;
 
 pub const EOS: [u32; 2] = [248046, 248044];
 
-/// Qwen3.5 chat format pieces (from chat_template.jinja, thinking disabled). Kept as data so other turn
-/// shapes (tools) can be built without code changes.
+/// Qwen3.5 chat format pieces (from chat_template.jinja, thinking disabled).
 pub struct Template {
     pub system: (&'static str, &'static str),
     pub user: (&'static str, &'static str),
@@ -167,7 +166,7 @@ const GIVE_UP_ROUNDS: usize = 6;
 /// Adaptive speculation policy. Drafts are accepted left to right, so with a per-draft acceptance p a round
 /// of k drafts yields E(k) = (1 - p^(k+1)) / (1 - p) tokens for cost[k] steps. Each round picks the k with
 /// the best E(k) / cost[k]; k = 0 (plain decoding, 1 token per step) when none clears the margin. p comes from
-/// accepted and rejected drafts of recent rounds (decayed per round) plus a prior from results/spec.md.
+/// accepted and rejected drafts of recent rounds (decayed per round) plus a prior.
 struct Policy {
     cost: &'static [f64; 8],
     kmax: usize,
@@ -176,7 +175,7 @@ struct Policy {
 }
 
 impl Policy {
-    /// Prior: p = 0.85 worth 4 drafts (spec.md: 80-88% of drafts accepted at k = 2..4 on cleanup prompts).
+    /// Prior: p = 0.85 worth 4 drafts (80-88% of drafts accepted at k = 2..4 on cleanup prompts).
     const PRIOR_ACC: f64 = 3.4;
     const PRIOR_REJ: f64 = 0.6;
     /// Per-round decay of the counts: the estimate follows the last ~7 rounds (output that stops copying the
@@ -215,7 +214,7 @@ impl Policy {
 /// and one writing mode. About 34 MB each on the 2B with a 574-token prompt, 90 MB on the 4B.
 const PREFIX_SLOTS: usize = 3;
 /// Saved prefix file format; bump when the layout or what the state means changes.
-const PREFIX_MAGIC: &[u8; 8] = b"BNSPFX01";
+const PREFIX_MAGIC: &[u8; 8] = b"BNSPFX02";
 const FNV: u64 = 0xcbf29ce484222325;
 
 /// State after a prefix (compact: KV sized to the prefix), for one adapter.
@@ -266,7 +265,6 @@ pub struct Model {
     pub w: Weights,
     pub text: Text,
     pub tok: Tokenizer,
-    pub template: Template,
     /// Cached prefix states, most recently used first.
     prefixes: Vec<Prefix>,
     /// Identity of the installed adapter (`adapter_id`), 0 without one.
@@ -285,31 +283,17 @@ pub struct Model {
 
 impl Model {
     pub fn load(dir: &Path, ctx: usize) -> Result<Model, String> {
-        let t = Instant::now();
         let gpu = Gpu::new()?;
-        let t_gpu = t.elapsed();
         let w = Weights::open(&dir.join("model.safetensors"), &gpu)?;
-        let t_w = t.elapsed();
         let cfg = model::Config::load(&dir.join("config.json"))?;
         cfg.check()?;
         let text = Text::new(&gpu, &w, &cfg, ctx);
-        let t_text = t.elapsed();
         let tok = Tokenizer::load(&dir.join("tokenizer.json"), &dir.join("tokenizer.bonsai"))?;
-        if std::env::var_os("BONSAI_LOADTIME").is_some() {
-            eprintln!(
-                "gpu+kernels {:?} weights {:?} text {:?} tokenizer {:?}",
-                t_gpu,
-                t_w - t_gpu,
-                t_text - t_w,
-                t.elapsed() - t_text
-            );
-        }
         Ok(Model {
             gpu,
             w,
             text,
             tok,
-            template: QWEN35,
             prefixes: Vec::new(),
             adapter: 0,
             prefix_dir: None,
@@ -334,7 +318,7 @@ impl Model {
     }
 
     /// Prefix snapshots only need layer state, so they skip the vocabulary projection.
-    pub fn prefill(&mut self, ids: &[u32], pos: &[[i32; 3]], predict: bool) -> u32 {
+    fn prefill(&mut self, ids: &[u32], predict: bool) -> u32 {
         self.flush_accept();
         let mut next = 0;
         let mut i = 0;
@@ -346,7 +330,7 @@ impl Model {
             let left = ids.len() - i;
             let t = if left <= TMAX { left } else { gpu::PREFILL_ROWS };
             self.text.write_ids(&ids[i..i + t]);
-            self.text.write_pos(&pos[i..i + t]);
+            self.text.write_pos(t);
             let wb = &self.w.buf;
             let mut cmd = self.gpu.begin();
             self.text.encode_embed(&mut cmd, wb, t);
@@ -362,39 +346,17 @@ impl Model {
                 next = self.text.argmax(1)[0];
             }
         }
-        if let Some(p) = pos.last() {
-            self.text.state.pos = p.iter().copied().max().unwrap() + 1;
-        }
         next
     }
 
-    /// One decode step: feed `id`, return the greedy next token.
-    pub fn step(&mut self, id: u32) -> u32 {
-        let mut cmd = self.gpu.begin();
-        encode_pending(&mut self.pending, &mut self.text, &self.w.buf, &mut cmd);
-        let p = self.text.state.pos;
-        self.text.write_ids(&[id]);
-        self.text.write_pos(&[[p, p, p]]);
-        let wb = &self.w.buf;
-        self.text.encode_embed(&mut cmd, wb, 1);
-        self.text.encode_layers(&mut cmd, wb, 1, false);
-        self.text.encode_head(&mut cmd, wb, 0, 1);
-        cmd.finish();
-        self.text.state.len += 1;
-        self.text.state.pos += 1;
-        self.text.argmax(1)[0]
-    }
-
     /// Feeds `ids` (last emitted token plus drafts) in one forward and returns the argmax at every row.
-    /// State is left untouched until `accept`.
-    pub fn verify(&mut self, ids: &[u32]) -> Vec<u32> {
+    /// State is left untouched until `defer_accept`.
+    fn verify(&mut self, ids: &[u32]) -> Vec<u32> {
         let mut cmd = self.gpu.begin();
         encode_pending(&mut self.pending, &mut self.text, &self.w.buf, &mut cmd);
         let t = ids.len();
-        let p = self.text.state.pos;
-        let pos: Vec<[i32; 3]> = (0..t as i32).map(|k| [p + k; 3]).collect();
         self.text.write_ids(ids);
-        self.text.write_pos(&pos);
+        self.text.write_pos(t);
         let wb = &self.w.buf;
         self.text.encode_embed(&mut cmd, wb, t);
         self.text.encode_layers(&mut cmd, wb, t, true);
@@ -403,20 +365,14 @@ impl Model {
         self.text.argmax(t)
     }
 
-    /// Commits the first `n` rows of the last `verify` call of `t` rows.
-    pub fn accept(&mut self, t: usize, n: usize) {
-        self.defer_accept(t, n);
-        self.flush_accept();
-    }
-
-    /// Like `accept`, but the commit is encoded at the start of the next `verify` or `step` command buffer,
-    /// which saves a submit and wait per speculation round. `flush_accept` runs it on its own.
-    pub fn defer_accept(&mut self, t: usize, n: usize) {
+    /// Commits the first `n` rows of the last `verify` call of `t` rows. The commit is encoded at the start of the
+    /// next command buffer, which saves a submit and wait per speculation round; `flush_accept` runs it on its own.
+    fn defer_accept(&mut self, t: usize, n: usize) {
         assert!(self.pending.is_none());
         self.pending = Some((t, n));
     }
 
-    pub fn flush_accept(&mut self) {
+    fn flush_accept(&mut self) {
         if self.pending.is_some() {
             let mut cmd = self.gpu.begin();
             encode_pending(&mut self.pending, &mut self.text, &self.w.buf, &mut cmd);
@@ -424,13 +380,9 @@ impl Model {
         }
     }
 
-    pub fn reset(&mut self) {
+    fn reset(&mut self) {
         self.pending = None;
         self.text.reset();
-    }
-
-    fn text_positions(start: i32, n: usize) -> Vec<[i32; 3]> {
-        (0..n as i32).map(|k| [start + k; 3]).collect()
     }
 
     /// Optionally restores the cached state after `prefix` (token ids) from memory or `prefix_dir`, or prefills and
@@ -452,16 +404,14 @@ impl Model {
                 self.text.encode_copy_state(&mut cmd, &p.snap, &self.text.state);
                 cmd.finish();
                 self.text.state.len = p.snap.len;
-                self.text.state.pos = p.snap.pos;
             }
             self.prefixes.insert(0, p);
             return prefix.len();
         }
         self.reset();
-        self.prefill(prefix, &Self::text_positions(0, prefix.len()), false);
+        self.prefill(prefix, false);
         let mut snap = self.new_snapshot(self.text.state.len);
         snap.len = self.text.state.len;
-        snap.pos = self.text.state.pos;
         let mut cmd = self.gpu.begin();
         self.text.encode_copy_state(&mut cmd, &self.text.state, &snap);
         cmd.finish();
@@ -507,18 +457,13 @@ impl Model {
         self.prefix_dir.as_ref()?;
         let identity = self.prefix_identity()?;
         let mut f = std::fs::File::open(self.prefix_path(&identity, ids)?).ok()?;
-        let mut head = vec![0u8; identity.len() + 4 * ids.len() + 16];
+        let mut head = vec![0u8; identity.len() + 4 * ids.len()];
         f.read_exact(&mut head).ok()?;
         let want: Vec<u8> = identity.iter().copied().chain(ids.iter().flat_map(|t| t.to_le_bytes())).collect();
-        if head[..want.len()] != want[..] {
+        if head != want {
             return None;
         }
-        let len = u64::from_le_bytes(head[want.len()..want.len() + 8].try_into().ok()?) as usize;
-        let pos = i64::from_le_bytes(head[want.len() + 8..].try_into().ok()?) as i32;
-        if len != ids.len() {
-            return None;
-        }
-        let mut snap = self.new_snapshot(len);
+        let mut snap = self.new_snapshot(ids.len());
         for (buf, n) in self.text.state_parts(&snap) {
             let mut part = vec![0u8; n];
             f.read_exact(&mut part).ok()?;
@@ -527,7 +472,7 @@ impl Model {
         if f.read(&mut [0u8]).ok()? != 0 {
             return None;
         }
-        (snap.len, snap.pos) = (len, pos);
+        snap.len = ids.len();
         Some(Prefix { ids: ids.to_vec(), adapter: self.adapter, snap })
     }
 
@@ -538,8 +483,6 @@ impl Model {
         let (Some(dir), Some(path)) = (self.prefix_dir.clone(), self.prefix_path(&identity, &p.ids)) else { return };
         let mut data = identity;
         data.extend(p.ids.iter().flat_map(|t| t.to_le_bytes()));
-        data.extend((p.snap.len as u64).to_le_bytes());
-        data.extend((p.snap.pos as i64).to_le_bytes());
         for (buf, n) in self.text.state_parts(&p.snap) {
             data.extend(gpu::read(buf, 0, n));
         }
@@ -564,43 +507,6 @@ impl Model {
         });
     }
 
-    fn start(&mut self, system: Option<&str>) -> usize {
-        let ids = match system {
-            Some(s) => {
-                let t = &self.template;
-                self.tok
-                    .encode(&format!("{}{}{}", t.system.0, s.trim(), t.system.1))
-            }
-            None => Vec::new(),
-        };
-        self.start_prefix(&ids, true)
-    }
-
-    /// Drops the prefix states held in memory (saved files stay).
-    pub fn clear_prefix_cache(&mut self) {
-        self.prefixes.clear();
-    }
-
-    /// System prompt + user input -> greedy output, streamed through `emit`.
-    pub fn generate(
-        &mut self,
-        system: Option<&str>,
-        user: &str,
-        max_tokens: usize,
-        emit: impl FnMut(&str),
-    ) -> Result<(Vec<u32>, Stats), String> {
-        let t0 = Instant::now();
-        let mut st = Stats::default();
-        st.cached_tokens = self.start(system);
-        let t = &self.template;
-        let mut text = String::from(t.user.0);
-        text.push_str(user.trim());
-        text.push_str(t.user.1);
-        text.push_str(t.assistant);
-        let raw = self.tok.encode(&text);
-        self.generate_after_prefix(raw, max_tokens, t0, st, emit)
-    }
-
     /// Prefills `raw` (user turn token ids) on top of the current state and decodes greedily.
     pub fn generate_after_prefix(
         &mut self,
@@ -610,10 +516,9 @@ impl Model {
         mut st: Stats,
         mut emit: impl FnMut(&str),
     ) -> Result<(Vec<u32>, Stats), String> {
-        let pos = Self::text_positions(self.text.state.pos, raw.len());
         st.prompt_tokens = raw.len();
         let tp = Instant::now();
-        let next = self.prefill(&raw, &pos, true);
+        let next = self.prefill(&raw, true);
         st.prefill_s = tp.elapsed().as_secs_f64();
         st.ttft_s = t0.elapsed().as_secs_f64();
         let td = Instant::now();
@@ -892,9 +797,5 @@ impl Model {
             prev = c;
         }
         None
-    }
-
-    pub fn dir(&self) -> &Path {
-        &self.dir
     }
 }
