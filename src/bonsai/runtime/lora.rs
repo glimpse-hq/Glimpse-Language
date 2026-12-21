@@ -41,12 +41,18 @@ struct T<'a> {
 }
 
 impl T<'_> {
-    /// Appends the values times `scale` as fp16. fp16 values that need no scaling are copied as they are.
-    fn append(&self, out: &mut Vec<u8>, scale: f32) {
-        let mut push = |x: f32| out.extend_from_slice(&f16::from_f32(x * scale).to_le_bytes());
+    /// Bytes as fp16.
+    fn len(&self) -> usize {
+        self.shape.iter().product::<usize>() * 2
+    }
+
+    /// Writes the values times `scale` as fp16. fp16 values that need no scaling are copied as they are.
+    fn write(&self, out: &mut [u8], scale: f32) {
+        let mut out16 = out.chunks_exact_mut(2);
+        let mut push = |x: f32| out16.next().unwrap().copy_from_slice(&f16::from_f32(x * scale).to_le_bytes());
         let u = |c: &[u8]| u16::from_le_bytes([c[0], c[1]]);
         match self.dtype {
-            "F16" if scale == 1.0 => out.extend_from_slice(self.raw),
+            "F16" if scale == 1.0 => out.copy_from_slice(self.raw),
             "F16" => self.raw.chunks_exact(2).for_each(|c| push(f16::from_bits(u(c)).to_f32())),
             "BF16" => self.raw.chunks_exact(2).for_each(|c| push(f32::from_bits((u(c) as u32) << 16))),
             _ => self.raw.chunks_exact(4).for_each(|c| push(f32::from_le_bytes(c.try_into().unwrap()))),
@@ -100,7 +106,7 @@ fn peft_scaling(dir: &Path) -> Result<f32, String> {
     Ok(if j["use_rslora"].as_bool() == Some(true) { alpha / r.sqrt() } else { alpha / r } as f32)
 }
 
-/// Loads the adapter `path`, read into `file`, for `text`'s layers.
+/// Loads the adapter `path`, whose bytes are `file`, for `text`'s layers.
 pub fn load(path: &Path, file: &[u8], text: &Text, gpu: &Gpu) -> Result<Lora, String> {
     let (header, body) = parse_header(file)?;
     let tensors = tensors(&header, body)?;
@@ -118,8 +124,9 @@ pub fn load(path: &Path, file: &[u8], text: &Text, gpu: &Gpu) -> Result<Lora, St
         let i = stem.find("layers.").ok_or(format!("lora: {k} is not a layer linear"))?;
         ab.entry(stem[i..].to_string()).or_default()[which] = Some(t);
     }
-    // fp16 values; every matrix starts at a multiple of 16 bytes
-    let mut data: Vec<u8> = Vec::with_capacity(body.len() + body.len() / 8);
+    // where each tensor goes in the buffer, and its scale; every matrix starts at a multiple of 16 bytes
+    let mut parts: Vec<(usize, &T, f32)> = Vec::new();
+    let mut end = 0;
     let (mut used, mut rank, mut max_rows) = (0, 0, 0);
     let mut groups = Vec::new();
     for layer in 0..text.n_layers() {
@@ -149,22 +156,16 @@ pub fn load(path: &Path, file: &[u8], text: &Text, gpu: &Gpu) -> Result<Lora, St
                 continue;
             }
             let (r, k) = (rank, present[0].2);
-            let a = data.len();
-            for p in &present {
-                match p.0 {
-                    Some((a, _)) => a.append(&mut data, 1.0),
-                    None => data.resize(data.len() + r * k * 2, 0),
-                }
+            let a = end;
+            for (i, p) in present.iter().enumerate() {
+                parts.extend(p.0.map(|(t, _)| (a + i * r * k * 2, t, 1.0)));
             }
-            data.resize(data.len().next_multiple_of(16), 0);
+            end = (a + present.len() * r * k * 2).next_multiple_of(16);
             let mut b = Vec::with_capacity(present.len());
             for p in &present {
-                b.push(data.len());
-                match p.0 {
-                    Some((_, b)) => b.append(&mut data, fold),
-                    None => data.resize(data.len() + p.1 * r * 2, 0),
-                }
-                data.resize(data.len().next_multiple_of(16), 0);
+                parts.extend(p.0.map(|(_, t)| (end, t, fold)));
+                b.push(end);
+                end = (end + p.1 * r * 2).next_multiple_of(16);
             }
             let g = Group { a, r, b };
             max_rows = max_rows.max(g.rows());
@@ -182,7 +183,11 @@ pub fn load(path: &Path, file: &[u8], text: &Text, gpu: &Gpu) -> Result<Lora, St
     if used == 0 {
         return Err("lora: no adapted linears".into());
     }
-    let buf = gpu.buffer(data.len());
-    gpu::write(&buf, 0, &data);
+    let buf = gpu.buffer(end);
+    gpu::fill(&buf, end, |out| {
+        for (at, t, scale) in parts {
+            t.write(&mut out[at..at + t.len()], scale);
+        }
+    });
     Ok(Lora { buf, groups, max_rows })
 }

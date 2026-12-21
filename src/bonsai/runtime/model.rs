@@ -1065,7 +1065,7 @@ impl Text {
     }
 
     /// A snapshot's buffers and their used bytes (GDN state, conv state, K, V), for saving and loading it with
-    /// `gpu::read` and `gpu::write`. Only while no GPU work writes `s`.
+    /// `gpu::read` and `gpu::fill`. Only while no GPU work writes `s`.
     pub fn state_parts<'a>(&self, s: &'a State) -> [(&'a Buffer, usize); 4] {
         let c = &self.cfg;
         let kv = self.n_attn * s.cap * c.kv_width() * 4;

@@ -28,8 +28,30 @@ pub const SWAP_STATES: bool = true;
 /// All kernels as built, for identifying saved states made with other kernels.
 pub static KERNEL_BLOB: &[u8] = METALLIB;
 
-/// The weights file's host mapping (pointer, length).
-pub struct Mapping(*mut c_void, usize);
+/// A file mapped read-only: pointer, mapped bytes (whole pages) and file bytes.
+pub struct Mapping(*mut c_void, usize, usize);
+
+/// Maps `path`, so its bytes never pass through the heap (macOS keeps freed large allocations resident).
+pub fn map_file(path: &std::path::Path) -> Result<Mapping, String> {
+    use std::os::fd::AsRawFd;
+    let f = std::fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let len = f.metadata().map_err(|e| e.to_string())?.len() as usize;
+    let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize;
+    let map_len = len.div_ceil(page) * page;
+    let ptr = unsafe { libc::mmap(std::ptr::null_mut(), map_len, libc::PROT_READ, libc::MAP_SHARED, f.as_raw_fd(), 0) };
+    if ptr == libc::MAP_FAILED {
+        return Err(format!("{}: mmap failed", path.display()));
+    }
+    Ok(Mapping(ptr, map_len, len))
+}
+
+impl std::ops::Deref for Mapping {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        unsafe { std::slice::from_raw_parts(self.0 as *const u8, self.2) }
+    }
+}
 
 impl Drop for Mapping {
     fn drop(&mut self) {
@@ -108,17 +130,9 @@ impl Gpu {
     /// Maps `path` and wraps it as one zero-copy buffer. `regions` (file offset, bytes) stay where they are.
     /// Returns the buffer and the mapping, which must outlive it.
     pub fn map_weights(&self, path: &std::path::Path, _regions: &mut [(usize, usize)]) -> Result<(Buffer, Mapping), String> {
-        use std::os::fd::AsRawFd;
-        let f = std::fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
-        let len = f.metadata().map_err(|e| e.to_string())?.len() as usize;
-        let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize;
-        let map_len = len.div_ceil(page) * page;
-        let ptr = unsafe { libc::mmap(std::ptr::null_mut(), map_len, libc::PROT_READ, libc::MAP_SHARED, f.as_raw_fd(), 0) };
-        if ptr == libc::MAP_FAILED {
-            return Err("mmap failed".into());
-        }
-        let buf = unsafe { self.buffer_no_copy(ptr, map_len) };
-        Ok((buf, Mapping(ptr, map_len)))
+        let map = map_file(path)?;
+        let buf = unsafe { self.buffer_no_copy(map.0, map.1) };
+        Ok((buf, map))
     }
 
     pub fn begin(&self) -> Cmd<'_> {
@@ -136,14 +150,21 @@ pub fn contents<T>(b: &Buffer) -> *mut T {
     b.contents().as_ptr() as *mut T
 }
 
+/// Lets `f` write the first `len` bytes of a buffer, zeros before.
+pub fn fill<R>(b: &Buffer, len: usize, f: impl FnOnce(&mut [u8]) -> R) -> R {
+    let bytes = unsafe { std::slice::from_raw_parts_mut(contents::<u8>(b), len) };
+    bytes.fill(0);
+    f(bytes)
+}
+
 /// Host to buffer copy.
 pub fn write(b: &Buffer, off: usize, data: &[u8]) {
     unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), contents::<u8>(b).add(off), data.len()) };
 }
 
-/// Buffer to host copy.
-pub fn read(b: &Buffer, off: usize, len: usize) -> Vec<u8> {
-    unsafe { std::slice::from_raw_parts(contents::<u8>(b).add(off), len) }.to_vec()
+/// Appends the first `len` bytes of a buffer to `out`.
+pub fn read(b: &Buffer, len: usize, out: &mut Vec<u8>) {
+    out.extend_from_slice(unsafe { std::slice::from_raw_parts(contents::<u8>(b), len) });
 }
 
 /// Zeroes the first `len` bytes.

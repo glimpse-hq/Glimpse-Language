@@ -308,7 +308,7 @@ impl Model {
 
     /// Applies a LoRA adapter (safetensors, see lora.rs). Drops cached prefix states made with a different one.
     pub fn set_lora(&mut self, path: &Path) -> Result<(), String> {
-        let file = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let file = gpu::map_file(path)?;
         let lora = lora::load(path, &file, &self.text, &self.gpu)?;
         self.text.set_lora(&self.gpu, lora);
         self.adapter = adapter_id(path, &file);
@@ -456,9 +456,7 @@ impl Model {
         }
         let mut snap = self.new_snapshot(ids.len());
         for (buf, n) in self.text.state_parts(&snap) {
-            let mut part = vec![0u8; n];
-            f.read_exact(&mut part).ok()?;
-            gpu::write(buf, 0, &part);
+            gpu::fill(buf, n, |bytes| f.read_exact(bytes)).ok()?;
         }
         if f.read(&mut [0u8]).ok()? != 0 {
             return None;
@@ -474,8 +472,10 @@ impl Model {
         let (Some(dir), Some(path)) = (self.prefix_dir.clone(), self.prefix_path(&identity, &p.ids)) else { return };
         let mut data = identity;
         data.extend(p.ids.iter().flat_map(|t| t.to_le_bytes()));
-        for (buf, n) in self.text.state_parts(&p.snap) {
-            data.extend(gpu::read(buf, 0, n));
+        let parts = self.text.state_parts(&p.snap);
+        data.reserve_exact(parts.iter().map(|(_, n)| n).sum());
+        for (buf, n) in parts {
+            gpu::read(buf, n, &mut data);
         }
         std::thread::spawn(move || {
             let tmp = path.with_extension("tmp");
