@@ -2,44 +2,15 @@
 
 use super::gpu::Gpu;
 use super::model::{Config, Text, VMAX};
-use super::tokenizer::Tokenizer;
+use super::super::{GenerateOptions, Stats};
+use super::tokenizer::{Tokenizer, Utf8Stream};
 use super::weights::Weights;
-use super::{Model, Prefix, QWEN35, Spec, Stats};
-use std::cell::Cell;
+use super::{Model, Output, Prefix, QWEN35};
 use std::io::Read;
 use std::ops::ControlFlow;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
-
-thread_local! {
-    static CANCEL: Cell<*const AtomicBool> = const { Cell::new(std::ptr::null()) };
-    static STOPPED: Cell<bool> = const { Cell::new(false) };
-}
-
-/// Checked by the decode loops between steps.
-pub(crate) fn cancelled() -> bool {
-    if STOPPED.with(Cell::get) {
-        return true;
-    }
-    let flag = CANCEL.with(Cell::get);
-    // Only set by `with_cancel`, which outlives every read.
-    !flag.is_null() && unsafe { &*flag }.load(Ordering::Relaxed)
-}
-
-fn with_cancel<R>(flag: Option<&AtomicBool>, f: impl FnOnce() -> R) -> R {
-    struct Reset;
-    impl Drop for Reset {
-        fn drop(&mut self) {
-            CANCEL.with(|c| c.set(std::ptr::null()));
-            STOPPED.with(|c| c.set(false));
-        }
-    }
-    CANCEL.with(|c| c.set(flag.map_or(std::ptr::null(), |f| f as *const AtomicBool)));
-    STOPPED.with(|c| c.set(false));
-    let _reset = Reset;
-    f()
-}
 
 /// `text`, trimmed, between the template's markers. Only the
 /// markers become control tokens; `<|im_end|>` typed inside `text` stays text.
@@ -64,7 +35,6 @@ pub(crate) struct Idle {
     cfg: Config,
     ctx: usize,
     dir: PathBuf,
-    spec: Option<Spec>,
     prefixes: Vec<Prefix>,
     adapter: u64,
     prefix_dir: Option<PathBuf>,
@@ -73,7 +43,6 @@ pub(crate) struct Idle {
 pub(crate) enum RunError {
     ContextTooLarge { tokens: usize, context: usize },
     Cancelled,
-    Runtime(String),
 }
 
 pub(crate) struct Run {
@@ -96,7 +65,6 @@ impl Model {
             w,
             tok,
             dir,
-            spec,
             prefixes,
             adapter,
             prefix_dir,
@@ -109,7 +77,6 @@ impl Model {
             cfg,
             ctx,
             dir,
-            spec,
             prefixes,
             adapter,
             prefix_dir,
@@ -184,15 +151,12 @@ impl Model {
         &mut self,
         system: &str,
         user: &str,
-        max_tokens: usize,
-        stop_at_eos: bool,
-        speculate: bool,
-        save_prompt: bool,
+        options: &GenerateOptions,
         cancel: Option<&AtomicBool>,
         on_text: &mut dyn FnMut(&str) -> ControlFlow<()>,
     ) -> Result<Run, RunError> {
-        let t0 = Instant::now();
-        let prefix = self.start_system(system, save_prompt, true)?;
+        let start = Instant::now();
+        let prefix = self.start_system(system, options.save_prompt, true)?;
         let t = &QWEN35;
         let raw = encode_turn(&self.tok, t.user.0, user, &format!("{}{}", t.user.1, t.assistant));
         let context = self.text.ctx;
@@ -203,35 +167,28 @@ impl Model {
                 context,
             });
         }
-        let max_tokens = max_tokens.min(context - used - VMAX);
-        let st = Stats {
+        let mut stats = Stats {
             cached_tokens: prefix,
             ..Default::default()
         };
-        let spec = self.spec;
-        if !speculate {
-            self.spec = None;
-        }
-        self.ignore_eos = !stop_at_eos;
-        let (result, stopped) = with_cancel(cancel, || {
-            let result = self.generate_after_prefix(raw, max_tokens, t0, st, |text| {
-                if !STOPPED.with(Cell::get) && on_text(text).is_break() {
-                    STOPPED.with(|c| c.set(true));
-                }
-            });
-            (result, STOPPED.with(Cell::get))
-        });
-        self.spec = spec;
-        self.ignore_eos = false;
-        let (ids, stats) = result.map_err(RunError::Runtime)?;
+        let mut out = Output {
+            ids: Vec::new(),
+            max_tokens: options.max_tokens.min(context - used - VMAX),
+            stop_at_eos: options.stop_at_eos,
+            stream: Utf8Stream::default(),
+            on_text,
+            stopped: false,
+            cancel,
+        };
+        self.generate(&raw, &mut out, options.speculate, start, &mut stats);
         if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
             return Err(RunError::Cancelled);
         }
         Ok(Run {
-            text: self.tok.decode(&ids),
+            text: self.tok.decode(&out.ids),
             stats,
-            max_tokens,
-            stopped,
+            max_tokens: out.max_tokens,
+            stopped: out.stopped,
         })
     }
 }
@@ -252,8 +209,6 @@ impl Idle {
             adapter: self.adapter,
             prefix_dir: self.prefix_dir,
             dir: self.dir,
-            spec: self.spec,
-            ignore_eos: false,
             pending: None,
         }
     }
@@ -304,14 +259,5 @@ mod tests {
             assert_eq!(cfg.rotary_dims, 64);
             assert_eq!(cfg.mrope, [11, 11, 10]);
         }
-    }
-
-    #[test]
-    fn cancel_flag_is_scoped() {
-        let flag = AtomicBool::new(true);
-        assert!(!cancelled());
-        assert!(with_cancel(Some(&flag), cancelled));
-        assert!(!cancelled());
-        assert!(!with_cancel(None, cancelled));
     }
 }

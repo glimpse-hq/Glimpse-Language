@@ -13,9 +13,12 @@ pub mod tokenizer;
 pub mod weights;
 pub(crate) mod ext;
 
+use super::Stats;
 use gpu::Gpu;
 use model::{State, Text, TMAX};
+use std::ops::ControlFlow;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 use tokenizer::{Tokenizer, Utf8Stream};
 use weights::Weights;
@@ -35,24 +38,11 @@ pub const QWEN35: Template = Template {
     assistant: "<|im_start|>assistant\n<think>\n\n</think>\n\n",
 };
 
-/// Prompt-lookup speculation: draft the source tokens that followed an occurrence of the output's last n words
-/// (n from `ngram_max` down to `ngram_min`); see `lookup` and `Model::draft_source`.
-#[derive(Debug, Clone, Copy)]
-pub struct Spec {
-    pub ngram_max: usize,
-    pub ngram_min: usize,
-    pub draft_max: usize,
-}
-
-impl Default for Spec {
-    fn default() -> Self {
-        Spec {
-            ngram_max: 3,
-            ngram_min: 1,
-            draft_max: model::VMAX - 1,
-        }
-    }
-}
+/// Prompt-lookup speculation drafts the source tokens that followed an occurrence of the output's last n words,
+/// n from here down to 1; see `lookup` and `Model::draft_source`.
+const NGRAM_MAX: usize = 3;
+/// Longest draft: a verify batch without the last emitted token.
+const DRAFT_MAX: usize = model::VMAX - 1;
 
 /// Draft source: the request's source tokens plus a matching key per word token (lowercase, without the
 /// leading space, so "Sam" after a cleanup still finds "sam"; punctuation-only tokens get no key and are
@@ -76,18 +66,17 @@ fn token_key(bytes: &[u8]) -> u64 {
 }
 
 /// Drafts from the sequence of matching keys for the user turn and output: the source tokens following an
-/// occurrence of the last n word keys of `seq` (n = ngram_max down to ngram_min). Takes the first occurrence
+/// occurrence of the last n word keys of `seq` (n = NGRAM_MAX down to 1), at most `k`. Takes the first occurrence
 /// that ends at or after `cursor` (where the previous draft's accepted part ended), else the first one.
 /// With no such match for any n, the nearest one further behind (a cursor that ran ahead in repeated text).
 /// Returns the draft and the source position it starts at.
-fn lookup(src: &Source, seq: &[u64], sp: &Spec, limit: usize, cursor: usize) -> (Vec<u32>, usize) {
-    let k = sp.draft_max.min(limit).min(model::VMAX - 1);
+fn lookup(src: &Source, seq: &[u64], k: usize, cursor: usize) -> (Vec<u32>, usize) {
     if k == 0 {
         return (Vec::new(), cursor);
     }
-    let mut pat = Vec::with_capacity(sp.ngram_max);
-    for &key in seq.iter().rev().take(4 * sp.ngram_max) {
-        if pat.len() == sp.ngram_max {
+    let mut pat = Vec::with_capacity(NGRAM_MAX);
+    for &key in seq.iter().rev().take(4 * NGRAM_MAX) {
+        if pat.len() == NGRAM_MAX {
             break;
         }
         if key & 1 != 0 {
@@ -97,7 +86,7 @@ fn lookup(src: &Source, seq: &[u64], sp: &Spec, limit: usize, cursor: usize) -> 
     pat.reverse();
     let w = &src.words;
     let mut far = None;
-    for n in (sp.ngram_min..=sp.ngram_max.min(pat.len())).rev() {
+    for n in (1..=pat.len()).rev() {
         let p = &pat[pat.len() - n..];
         let (mut hit, mut behind) = (None, None);
         for i in 0..w.len().saturating_sub(n - 1) {
@@ -169,7 +158,6 @@ const GIVE_UP_ROUNDS: usize = 6;
 /// accepted and rejected drafts of recent rounds (decayed per round) plus a prior.
 struct Policy {
     cost: &'static [f64; 8],
-    kmax: usize,
     acc: f64,
     rej: f64,
 }
@@ -182,8 +170,8 @@ impl Policy {
     /// input, like the run-on tail after a cleanup, drops it within a few rounds).
     const DECAY: f64 = 0.85;
 
-    fn new(cost: &'static [f64; 8], kmax: usize) -> Policy {
-        Policy { cost, kmax: kmax.min(7), acc: 0.0, rej: 0.0 }
+    fn new(cost: &'static [f64; 8]) -> Policy {
+        Policy { cost, acc: 0.0, rej: 0.0 }
     }
 
     fn p(&self) -> f64 {
@@ -194,7 +182,7 @@ impl Policy {
     fn choose(&self, limit: usize, min_gain: f64) -> (usize, f64) {
         let p = self.p();
         let mut best = (0, 1.0);
-        for k in 1..=self.kmax.min(limit) {
+        for k in 1..=DRAFT_MAX.min(limit) {
             let g = (1.0 - p.powi(k as i32 + 1)) / (1.0 - p) / self.cost[k];
             if g > best.1 && g > min_gain {
                 best = (k, g);
@@ -245,19 +233,40 @@ fn adapter_id(path: &Path, file: &[u8]) -> u64 {
     h | 1
 }
 
-#[derive(Debug, Default, Clone)]
-pub struct Stats {
-    pub prompt_tokens: usize,
-    pub cached_tokens: usize,
-    pub gen_tokens: usize,
-    pub prefill_s: f64,
-    pub ttft_s: f64,
-    pub decode_s: f64,
-    pub verify_calls: usize,
-    pub drafted: usize,
-    pub accepted: usize,
-    /// Plain-to-speculation switches of the adaptive policy.
-    pub switches: usize,
+/// What a request decodes into: the tokens so far, who watches them, and when to stop.
+struct Output<'a> {
+    ids: Vec<u32>,
+    max_tokens: usize,
+    stop_at_eos: bool,
+    stream: Utf8Stream,
+    on_text: &'a mut dyn FnMut(&str) -> ControlFlow<()>,
+    /// `on_text` asked to stop.
+    stopped: bool,
+    cancel: Option<&'a AtomicBool>,
+}
+
+impl Output<'_> {
+    /// Checked between submissions.
+    fn halted(&self) -> bool {
+        self.stopped || self.cancel.is_some_and(|c| c.load(Ordering::Relaxed))
+    }
+
+    fn full(&self) -> bool {
+        self.ids.len() >= self.max_tokens
+    }
+
+    /// Adds a decoded token, or returns false when the output ends before it (end of turn or the token cap).
+    fn push(&mut self, tok: &Tokenizer, id: u32) -> bool {
+        if self.full() || (self.stop_at_eos && EOS.contains(&id)) {
+            return false;
+        }
+        self.ids.push(id);
+        let text = self.stream.push(tok.token_bytes(id));
+        if !self.stopped && (self.on_text)(&text).is_break() {
+            self.stopped = true;
+        }
+        true
+    }
 }
 
 pub struct Model {
@@ -272,13 +281,8 @@ pub struct Model {
     /// Where prefix states are saved and looked up across processes; None keeps them in memory only.
     pub prefix_dir: Option<std::path::PathBuf>,
     dir: std::path::PathBuf,
-    /// Prompt-lookup speculation for generate() (on by default; draft length chosen per round by `Policy`, up
-    /// to `draft_max`; output is token-identical to plain greedy); None decodes one token per step, pipelined.
-    pub spec: Option<Spec>,
     /// Deferred accept (t, n) of the last verify.
     pending: Option<(usize, usize)>,
-    /// Benchmarks only: keep decoding past EOS.
-    pub ignore_eos: bool,
 }
 
 impl Model {
@@ -298,9 +302,7 @@ impl Model {
             adapter: 0,
             prefix_dir: None,
             dir: dir.to_path_buf(),
-            spec: Some(Spec::default()),
             pending: None,
-            ignore_eos: false,
         })
     }
 
@@ -314,12 +316,13 @@ impl Model {
         Ok(())
     }
 
-    /// Prefix snapshots only need layer state, so they skip the vocabulary projection.
-    fn prefill(&mut self, ids: &[u32], predict: bool) -> u32 {
+    /// Feeds `ids` and, with `predict`, returns the next token. Prefix snapshots only need layer state, so they skip
+    /// the vocabulary projection. Stops at the next batch once `halted`.
+    fn prefill(&mut self, ids: &[u32], predict: bool, halted: impl Fn() -> bool) -> u32 {
         let mut next = 0;
         let mut i = 0;
         while i < ids.len() {
-            if ext::cancelled() {
+            if halted() {
                 return EOS[0];
             }
             // a remainder of up to 16 rows joins the chunk before it, keeping the matmuls on their T > 16 kernel
@@ -397,7 +400,7 @@ impl Model {
             return prefix.len();
         }
         self.reset();
-        self.prefill(prefix, false);
+        self.prefill(prefix, false, || false);
         let mut snap = self.new_snapshot(self.text.state.len);
         snap.len = self.text.state.len;
         let mut cmd = self.gpu.begin();
@@ -495,36 +498,24 @@ impl Model {
         });
     }
 
-    /// Prefills `raw` (user turn token ids) on top of the current state and decodes greedily.
-    pub fn generate_after_prefix(
-        &mut self,
-        raw: Vec<u32>,
-        max_tokens: usize,
-        t0: Instant,
-        mut st: Stats,
-        mut emit: impl FnMut(&str),
-    ) -> Result<(Vec<u32>, Stats), String> {
+    /// Prefills `raw` (user turn token ids) on top of the current state and decodes greedily into `out`.
+    /// `start` is when the request started.
+    fn generate(&mut self, raw: &[u32], out: &mut Output, speculate: bool, start: Instant, st: &mut Stats) {
         st.prompt_tokens = raw.len();
-        let tp = Instant::now();
-        let next = self.prefill(&raw, true);
-        st.prefill_s = tp.elapsed().as_secs_f64();
-        st.ttft_s = t0.elapsed().as_secs_f64();
-        let td = Instant::now();
-        let mut out = Vec::new();
-        let mut stream = Utf8Stream::default();
-        if max_tokens > 0 && !EOS.contains(&next) {
-            out.push(next);
-            emit(&stream.push(self.tok.token_bytes(next)));
-            match self.spec {
-                Some(sp) => self.decode_spec(sp, &raw, &mut out, max_tokens, &mut st, &mut stream, &mut emit),
-                None => {
-                    self.decode_plain(next, &mut out, max_tokens, &mut stream, &mut emit, |_, _| false);
-                }
+        let prefill = Instant::now();
+        let next = self.prefill(raw, true, || out.halted());
+        st.prefill = prefill.elapsed();
+        st.first_token = start.elapsed();
+        let decode = Instant::now();
+        if out.push(&self.tok, next) {
+            if speculate {
+                self.decode_spec(raw, out, st);
+            } else {
+                self.decode_plain(next, out, |_, _| false);
             }
         }
-        st.decode_s = td.elapsed().as_secs_f64();
-        st.gen_tokens = out.len();
-        Ok((out, st))
+        st.decode = decode.elapsed();
+        st.generated_tokens = out.ids.len();
     }
 
     /// What a cleanup does to the words of a lowercase transcript, applied to a draft word by word: " i"
@@ -607,22 +598,12 @@ impl Model {
     /// Prompt-lookup speculation with the adaptive policy (`Policy`): each round drafts the k that maximizes
     /// expected tokens per unit of verify cost, or decodes plainly (pipelined) while speculation does not pay,
     /// scoring shadow rounds on the real output to decide when to switch back. `out` holds the first token.
-    #[allow(clippy::too_many_arguments)]
-    fn decode_spec(
-        &mut self,
-        sp: Spec,
-        user: &[u32],
-        out: &mut Vec<u32>,
-        max_tokens: usize,
-        st: &mut Stats,
-        stream: &mut Utf8Stream,
-        emit: &mut impl FnMut(&str),
-    ) {
+    fn decode_spec(&mut self, user: &[u32], out: &mut Output, st: &mut Stats) {
         let cost = self.gpu.verify_cost(self.text.cfg.hidden);
-        let mut pol = Policy::new(cost, sp.draft_max);
+        let mut pol = Policy::new(cost);
         let src = self.draft_source(user);
         let key = |tok: &Tokenizer, id: u32| token_key(tok.token_bytes(id));
-        let mut seq: Vec<u64> = user.iter().chain(out.iter()).map(|&id| key(&self.tok, id)).collect();
+        let mut seq: Vec<u64> = user.iter().chain(&out.ids).map(|&id| key(&self.tok, id)).collect();
         // where in `src` the last draft's accepted part ended; rounds in a row whose first draft token failed
         // at source position .0 (a draft from there is not tried a third time)
         let mut cursor = 0;
@@ -633,19 +614,16 @@ impl Model {
         let given_up = |f: (usize, usize), j: usize| f.0 == j && f.1 >= 2;
         // realized tokens and table cost of recent verify rounds (decayed like the policy's counts)
         let (mut got, mut spent, mut rounds) = (0.0, 0.0, 0);
-        while out.len() < max_tokens {
-            if ext::cancelled() {
-                return;
-            }
-            let last = *out.last().unwrap();
-            let left = max_tokens - out.len();
+        while !out.full() && !out.halted() {
+            let last = *out.ids.last().unwrap();
+            let left = out.max_tokens - out.ids.len();
             if rounds >= GIVE_UP_ROUNDS && got < KEEP_GAIN * spent {
                 // Acceptance comes in bursts the estimate keeps chasing: plain for the rest of the request.
-                self.decode_plain(last, out, max_tokens, stream, emit, |_, _| false);
+                self.decode_plain(last, out, |_, _| false);
                 return;
             }
             let k = pol.choose(left - 1, KEEP_GAIN).0;
-            let (mut draft, dpos) = lookup(&src, &seq, &Spec { draft_max: k, ..sp }, left - 1, cursor);
+            let (mut draft, dpos) = lookup(&src, &seq, k, cursor);
             if given_up(failed, dpos) || brk(*seq.last().unwrap()) {
                 draft.clear();
             }
@@ -672,20 +650,19 @@ impl Model {
                         }
                     }
                     if sh.is_empty() && seq.len() >= next_start {
-                        (sh, sh_src) = lookup(&src, &seq, &sp, usize::MAX, cursor);
+                        (sh, sh_src) = lookup(&src, &seq, DRAFT_MAX, cursor);
                         sh_pos = seq.len();
                         next_start = seq.len() + 1;
                     }
                     // switch back only when lookup has a draft for the next round
-                    pol.choose(sp.draft_max, ENTER_GAIN).0 > 0 && !brk(seq[j]) && {
-                        let (d, j) = lookup(&src, &seq, &sp, usize::MAX, cursor);
+                    pol.choose(DRAFT_MAX, ENTER_GAIN).0 > 0 && !brk(seq[j]) && {
+                        let (d, j) = lookup(&src, &seq, DRAFT_MAX, cursor);
                         !d.is_empty() && !given_up(failed, j)
                     }
                 };
-                match self.decode_plain(last, out, max_tokens, stream, emit, stop) {
+                match self.decode_plain(last, out, stop) {
                     Some(id) => {
                         seq.push(key(&self.tok, id));
-                        st.switches += 1;
                         continue;
                     }
                     None => return,
@@ -708,7 +685,6 @@ impl Model {
                 got = got * Policy::DECAY + (m + 1) as f64;
                 spent = spent * Policy::DECAY + cost[draft.len()];
                 rounds += 1;
-                st.verify_calls += 1;
                 st.drafted += draft.len();
                 st.accepted += m;
                 let mut v = draft[..m].to_vec();
@@ -716,12 +692,10 @@ impl Model {
                 v
             };
             for id in new {
-                if (EOS.contains(&id) && !self.ignore_eos) || out.len() >= max_tokens {
+                if !out.push(&self.tok, id) {
                     return;
                 }
-                out.push(id);
                 seq.push(key(&self.tok, id));
-                emit(&stream.push(self.tok.token_bytes(id)));
             }
         }
     }
@@ -733,13 +707,10 @@ impl Model {
     fn decode_plain(
         &mut self,
         feed: u32,
-        out: &mut Vec<u32>,
-        max_tokens: usize,
-        stream: &mut Utf8Stream,
-        emit: &mut impl FnMut(&str),
+        out: &mut Output,
         mut stop: impl FnMut(u32, &Tokenizer) -> bool,
     ) -> Option<u32> {
-        if out.len() >= max_tokens {
+        if out.full() {
             return None;
         }
         self.text.set_ring(0, feed);
@@ -748,13 +719,13 @@ impl Model {
         encode_pending(&mut self.pending, &mut self.text, &self.w.buf, &mut cmd);
         self.text.encode_step(&mut cmd, &self.w.buf, k);
         let mut prev = cmd.commit();
-        while out.len() < max_tokens {
-            if ext::cancelled() {
+        while !out.full() {
+            if out.halted() {
                 prev.wait();
                 break;
             }
             k += 1;
-            let cur = if out.len() + 1 < max_tokens {
+            let cur = if out.ids.len() + 1 < out.max_tokens {
                 let mut cmd = self.gpu.begin();
                 self.text.encode_step(&mut cmd, &self.w.buf, k);
                 Some(cmd.commit())
@@ -763,24 +734,17 @@ impl Model {
             };
             prev.wait();
             let id = self.text.ring(k);
-            if EOS.contains(&id) && !self.ignore_eos {
+            if !out.push(&self.tok, id) {
                 if let Some(c) = cur {
                     c.wait();
                 }
                 break;
             }
-            out.push(id);
-            emit(&stream.push(self.tok.token_bytes(id)));
             let Some(c) = cur else { break };
             if stop(id, &self.tok) {
                 c.wait();
                 let id = self.text.ring(k + 1);
-                if (EOS.contains(&id) && !self.ignore_eos) || out.len() >= max_tokens {
-                    return None;
-                }
-                out.push(id);
-                emit(&stream.push(self.tok.token_bytes(id)));
-                return Some(id);
+                return out.push(&self.tok, id).then_some(id);
             }
             prev = c;
         }
