@@ -33,35 +33,53 @@ pub struct Lora {
     pub max_rows: usize,
 }
 
-struct T {
+/// One adapter tensor, still in the file's bytes.
+struct T<'a> {
     shape: Vec<usize>,
-    data: Vec<f32>,
+    dtype: &'a str,
+    raw: &'a [u8],
 }
 
-fn read_safetensors(path: &Path) -> Result<HashMap<String, T>, String> {
-    let b = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    if b.len() < 8 {
-        return Err("lora: not a safetensors file".into());
+impl T<'_> {
+    /// Appends the values times `scale` as fp16. fp16 values that need no scaling are copied as they are.
+    fn append(&self, out: &mut Vec<u8>, scale: f32) {
+        let mut push = |x: f32| out.extend_from_slice(&f16::from_f32(x * scale).to_le_bytes());
+        let u = |c: &[u8]| u16::from_le_bytes([c[0], c[1]]);
+        match self.dtype {
+            "F16" if scale == 1.0 => out.extend_from_slice(self.raw),
+            "F16" => self.raw.chunks_exact(2).for_each(|c| push(f16::from_bits(u(c)).to_f32())),
+            "BF16" => self.raw.chunks_exact(2).for_each(|c| push(f32::from_bits((u(c) as u32) << 16))),
+            _ => self.raw.chunks_exact(4).for_each(|c| push(f32::from_le_bytes(c.try_into().unwrap()))),
+        }
     }
-    let n = u64::from_le_bytes(b[..8].try_into().unwrap()) as usize;
-    let h: serde_json::Value = serde_json::from_slice(b.get(8..8 + n).ok_or("lora: bad header")?).map_err(|e| e.to_string())?;
-    let body = &b[8 + n..];
+}
+
+fn parse_header(file: &[u8]) -> Result<(serde_json::Value, &[u8]), String> {
+    let n = file.first_chunk().ok_or("lora: not a safetensors file")?;
+    let (head, body) = file[8..].split_at_checked(u64::from_le_bytes(*n) as usize).ok_or("lora: bad header")?;
+    Ok((serde_json::from_slice(head).map_err(|e| e.to_string())?, body))
+}
+
+fn tensors<'a>(header: &'a serde_json::Value, body: &'a [u8]) -> Result<HashMap<&'a str, T<'a>>, String> {
     let mut out = HashMap::new();
-    for (k, v) in h.as_object().ok_or("lora: bad header")? {
+    for (k, v) in header.as_object().ok_or("lora: bad header")? {
         if k == "__metadata__" {
             continue;
         }
         let o = &v["data_offsets"];
         let (s, e) = (o[0].as_u64().unwrap_or(0) as usize, o[1].as_u64().unwrap_or(0) as usize);
         let raw = body.get(s..e).ok_or(format!("lora: {k} out of range"))?;
-        let data: Vec<f32> = match v["dtype"].as_str().unwrap_or("") {
-            "F32" => raw.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect(),
-            "F16" => raw.chunks_exact(2).map(|c| f16::from_bits(u16::from_le_bytes([c[0], c[1]])).to_f32()).collect(),
-            "BF16" => raw.chunks_exact(2).map(|c| f32::from_bits((u16::from_le_bytes([c[0], c[1]]) as u32) << 16)).collect(),
+        let dtype = v["dtype"].as_str().unwrap_or("");
+        let width = match dtype {
+            "F32" => 4,
+            "F16" | "BF16" => 2,
             d => return Err(format!("lora: {k}: unsupported dtype {d}")),
         };
-        let shape = v["shape"].as_array().ok_or("lora: shape")?.iter().map(|x| x.as_u64().unwrap_or(0) as usize).collect();
-        out.insert(k.clone(), T { shape, data });
+        let shape: Vec<usize> = v["shape"].as_array().ok_or("lora: shape")?.iter().map(|x| x.as_u64().unwrap_or(0) as usize).collect();
+        if raw.len() != shape.iter().product::<usize>() * width {
+            return Err(format!("lora: {k}: size does not match its shape"));
+        }
+        out.insert(k.as_str(), T { shape, dtype, raw });
     }
     Ok(out)
 }
@@ -82,11 +100,12 @@ fn peft_scaling(dir: &Path) -> Result<f32, String> {
     Ok(if j["use_rslora"].as_bool() == Some(true) { alpha / r.sqrt() } else { alpha / r } as f32)
 }
 
-/// Loads `path` for `text`'s layers, B multiplied by `scale`.
-pub fn load(path: &Path, scale: f32, text: &Text, gpu: &Gpu) -> Result<Lora, String> {
-    let tensors = read_safetensors(path)?;
+/// Loads the adapter `path`, read into `file`, for `text`'s layers.
+pub fn load(path: &Path, file: &[u8], text: &Text, gpu: &Gpu) -> Result<Lora, String> {
+    let (header, body) = parse_header(file)?;
+    let tensors = tensors(&header, body)?;
     let peft = tensors.keys().any(|k| k.ends_with(".weight"));
-    let fold = if peft { peft_scaling(path.parent().unwrap_or(Path::new(".")))? } else { 1.0 } * scale;
+    let fold = if peft { peft_scaling(path.parent().unwrap_or(Path::new(".")))? } else { 1.0 };
     // "layers.N.<mod>" -> (A, B)
     let mut ab: HashMap<String, [Option<&T>; 2]> = HashMap::new();
     for (k, t) in &tensors {
@@ -99,15 +118,8 @@ pub fn load(path: &Path, scale: f32, text: &Text, gpu: &Gpu) -> Result<Lora, Str
         let i = stem.find("layers.").ok_or(format!("lora: {k} is not a layer linear"))?;
         ab.entry(stem[i..].to_string()).or_default()[which] = Some(t);
     }
-    let mut halfs: Vec<u16> = Vec::new();
-    let mut push = |v: &mut dyn Iterator<Item = f32>| -> usize {
-        let off = halfs.len() * 2;
-        halfs.extend(v.map(|x| f16::from_f32(x).to_bits()));
-        while halfs.len() % 8 != 0 {
-            halfs.push(0);
-        }
-        off
-    };
+    // fp16 values; every matrix starts at a multiple of 16 bytes
+    let mut data: Vec<u8> = Vec::with_capacity(body.len() + body.len() / 8);
     let (mut used, mut rank, mut max_rows) = (0, 0, 0);
     let mut groups = Vec::new();
     for layer in 0..text.n_layers() {
@@ -137,17 +149,23 @@ pub fn load(path: &Path, scale: f32, text: &Text, gpu: &Gpu) -> Result<Lora, Str
                 continue;
             }
             let (r, k) = (rank, present[0].2);
-            let a = push(&mut present.iter().flat_map(|p| match p.0 {
-                Some((a, _)) => a.data.clone(),
-                None => vec![0.0; r * k],
-            }));
-            let b = present
-                .iter()
-                .map(|p| match p.0 {
-                    Some((_, b)) => push(&mut b.data.iter().map(|x| x * fold)),
-                    None => push(&mut std::iter::repeat_n(0.0, p.1 * r)),
-                })
-                .collect();
+            let a = data.len();
+            for p in &present {
+                match p.0 {
+                    Some((a, _)) => a.append(&mut data, 1.0),
+                    None => data.resize(data.len() + r * k * 2, 0),
+                }
+            }
+            data.resize(data.len().next_multiple_of(16), 0);
+            let mut b = Vec::with_capacity(present.len());
+            for p in &present {
+                b.push(data.len());
+                match p.0 {
+                    Some((_, b)) => b.append(&mut data, fold),
+                    None => data.resize(data.len() + p.1 * r * 2, 0),
+                }
+                data.resize(data.len().next_multiple_of(16), 0);
+            }
             let g = Group { a, r, b };
             max_rows = max_rows.max(g.rows());
             gs[gi] = Some(g);
@@ -164,8 +182,7 @@ pub fn load(path: &Path, scale: f32, text: &Text, gpu: &Gpu) -> Result<Lora, Str
     if used == 0 {
         return Err("lora: no adapted linears".into());
     }
-    let buf = gpu.buffer(halfs.len() * 2);
-    let bytes: Vec<u8> = halfs.iter().flat_map(|h| h.to_le_bytes()).collect();
-    gpu::write(&buf, 0, &bytes);
+    let buf = gpu.buffer(data.len());
+    gpu::write(&buf, 0, &data);
     Ok(Lora { buf, groups, max_rows })
 }

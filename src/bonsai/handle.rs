@@ -209,8 +209,8 @@ impl Handle {
                 let adapter = self.adapter.as_deref();
                 let woken = guarded(move || {
                     let mut model = idle.wake();
-                    if adapter.is_some() {
-                        model.set_lora(adapter, 1.0)?;
+                    if let Some(adapter) = adapter {
+                        model.set_lora(adapter)?;
                     }
                     Ok(model)
                 })
@@ -236,8 +236,8 @@ fn load_model(dir: &Path, adapter: Option<&Path>) -> Result<Model, BonsaiError> 
     guarded(|| {
         let mut model = Model::load(dir, CONTEXT)?;
         model.prefix_dir = Some(dir.join(PREFIX_DIR));
-        if adapter.is_some() {
-            model.set_lora(adapter, 1.0)?;
+        if let Some(adapter) = adapter {
+            model.set_lora(adapter)?;
         }
         model.remove_stale_prefixes();
         Ok(model)

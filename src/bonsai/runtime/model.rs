@@ -383,9 +383,9 @@ impl Text {
         self.layers.len()
     }
 
-    /// Installs (or with None removes) a LoRA adapter. The caller drops any cached state.
-    pub fn set_lora(&mut self, gpu: &Gpu, lora: Option<Lora>) {
-        self.lora = lora.map(|lora| LoraState {
+    /// Installs a LoRA adapter. The caller drops any cached state.
+    pub fn set_lora(&mut self, gpu: &Gpu, lora: Lora) {
+        self.lora = Some(LoraState {
             u: gpu.buffer(TMAX * lora.max_rows * 4),
             lora,
         });

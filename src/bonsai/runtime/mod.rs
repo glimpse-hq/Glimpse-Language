@@ -236,13 +236,13 @@ fn hash_bytes(mut h: u64, b: &[u8]) -> u64 {
     h ^ b.len() as u64
 }
 
-/// Identity of an adapter as loaded: its file, the PEFT config beside it (alpha / r) and the scale. Never 0.
-fn adapter_id(path: &Path, scale: f32) -> Result<u64, String> {
-    let mut h = hash_bytes(FNV, &std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?);
+/// Identity of the adapter `path` with contents `file`: those and the PEFT config beside it (alpha / r). Never 0.
+fn adapter_id(path: &Path, file: &[u8]) -> u64 {
+    let mut h = hash_bytes(FNV, file);
     if let Ok(cfg) = std::fs::read(path.parent().unwrap_or(Path::new(".")).join("adapter_config.json")) {
         h = hash_bytes(h, &cfg);
     }
-    Ok(hash_bytes(h, &scale.to_le_bytes()) | 1)
+    h | 1
 }
 
 #[derive(Debug, Default, Clone)]
@@ -304,16 +304,13 @@ impl Model {
         })
     }
 
-    /// Applies a LoRA adapter (safetensors, see lora.rs) with B scaled by `scale`; None or scale 0 runs the base.
-    /// Drops cached prefix states made with a different adapter.
-    pub fn set_lora(&mut self, path: Option<&Path>, scale: f32) -> Result<(), String> {
-        let (l, id) = match path {
-            Some(p) if scale != 0.0 => (Some(lora::load(p, scale, &self.text, &self.gpu)?), adapter_id(p, scale)?),
-            _ => (None, 0),
-        };
-        self.text.set_lora(&self.gpu, l);
-        self.adapter = id;
-        self.prefixes.retain(|p| p.adapter == id);
+    /// Applies a LoRA adapter (safetensors, see lora.rs). Drops cached prefix states made with a different one.
+    pub fn set_lora(&mut self, path: &Path) -> Result<(), String> {
+        let file = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let lora = lora::load(path, &file, &self.text, &self.gpu)?;
+        self.text.set_lora(&self.gpu, lora);
+        self.adapter = adapter_id(path, &file);
+        self.prefixes.retain(|p| p.adapter == self.adapter);
         Ok(())
     }
 
