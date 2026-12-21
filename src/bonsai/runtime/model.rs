@@ -460,14 +460,19 @@ impl Text {
         // Metal: fused shared-input kernels; Vulkan keeps per-matrix dispatches (gpu_vk maps them to qmm_cm)
         #[cfg(target_os = "macos")]
         {
-            // T = 2, 3: qmvr (decode math per row); verify batches: qmvxm, 8 rows per pass; prefill: qmm tiles
-            let (kernel, step) = match t {
-                2 | 3 => ("qmvr", t),
-                4..=16 => ("qmvxm", 8),
-                _ => ("qmm", t),
-            };
-            for c in (0..t).step_by(step) {
-                self.qmm_fused(kernel, cmd, wb, ls, x, c, (t - c).min(step), add, group);
+            // T = 2, 3: qmvr (decode math per row). Above that qmvxm (8 tokens a tile) and qmm (32) give the same bits:
+            // qmm costs less per token on full tiles, but needs more than 64 of them to fill the GPU.
+            let total: usize = ls.iter().map(|(l, _)| l.o).sum();
+            if t <= 3 {
+                self.qmm_fused("qmvr", cmd, wb, ls, x, 0, t, add, group);
+            } else if t <= 24 || total / 64 * t.div_ceil(32) <= 64 {
+                self.qmm_fused("qmvxm", cmd, wb, ls, x, 0, t, add, group);
+            } else {
+                let tail = if t % 32 <= 16 { t % 32 } else { 0 };
+                self.qmm_fused("qmm", cmd, wb, ls, x, 0, t - tail, add, group);
+                if tail > 0 {
+                    self.qmm_fused("qmvxm", cmd, wb, ls, x, t - tail, tail, add, group);
+                }
             }
         }
         #[cfg(not(target_os = "macos"))]
@@ -534,7 +539,7 @@ impl Text {
         }
         match kernel {
             "qmvr" => cmd.run(kernel, &args, (total / 8, 1, 1), (64 * t, 1, 1)),
-            "qmvxm" => cmd.run(kernel, &args, (total / 32, 1, 1), (128, 1, 1)),
+            "qmvxm" => cmd.run(kernel, &args, (total / 32, t.div_ceil(8), 1), (128, 1, 1)),
             _ => cmd.run(kernel, &args, (total / 64, t.div_ceil(32), 1), (64, 1, 1)),
         }
     }

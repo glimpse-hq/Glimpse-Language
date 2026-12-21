@@ -661,10 +661,11 @@ kernel void attn_prep(device const float* qp [[buffer(0)]], device const float* 
     else kc[((off + t) * KV + (hh - H)) * 256 + d] = x;
 }
 
-// Verify matmul for up to three matrices sharing X (rows of matrix i follow matrix i - 1), T <= 8: MMA with X as
+// Verify and short prefill matmul for up to three matrices sharing X (rows of matrix i follow matrix i - 1): MMA with X as
 // the A operand (8 tokens x 8 k, plain device loads) and the weight tile as B (8 k x 8 rows) decoded in registers,
 // lane owns (k = fm, rows fn and fn + 1); codes become floats through the exponent bits (exact, no conversion).
-// Same MMA chain per output as qmm. 4 simdgroups x 8 rows per threadgroup, K step 64. Grid OT / 32, 128 threads.
+// Same MMA chain per output as qmm. 4 simdgroups x 8 rows per threadgroup, K step 64. Grid
+// (OT / 32, ceil(T / 8)), 128 threads.
 kernel void qmvxm(device const uint* W0 [[buffer(0)]], device const half* S0 [[buffer(1)]], device float* Y0 [[buffer(2)]],
                   device const uint* W1 [[buffer(3)]], device const half* S1 [[buffer(4)]], device float* Y1 [[buffer(5)]],
                   device const uint* W2 [[buffer(6)]], device const half* S2 [[buffer(7)]], device float* Y2 [[buffer(8)]],
@@ -673,9 +674,9 @@ kernel void qmvxm(device const uint* W0 [[buffer(0)]], device const half* S0 [[b
                   constant uint& T [[buffer(15)]], device const half* B0 [[buffer(16)]], device const half* B1 [[buffer(17)]],
                   device const half* B2 [[buffer(18)]], device const float* u [[buffer(19)]], constant uint& lr [[buffer(20)]],
                   constant uint& UR [[buffer(21)]],
-                  uint tg [[threadgroup_position_in_grid]],
+                  uint2 tg [[threadgroup_position_in_grid]],
                   uint sid [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
-    uint n0 = (tg * 4 + sid) * 8;
+    uint n0 = (tg.x * 4 + sid) * 8, t0 = tg.y * 8;
     device const uint* W; device const half* S; device float* Y; device const half* Bm; uint O;
     if (n0 < O0) { W = W0; S = S0; Y = Y0; Bm = B0; O = O0; }
     else if (n0 < O0 + O1) { W = W1; S = S1; Y = Y1; Bm = B1; O = O1; n0 -= O0; u += lr; }
@@ -696,14 +697,14 @@ kernel void qmvxm(device const uint* W0 [[buffer(0)]], device const half* S0 [[b
             uint i = 8 * f + fm;  // code index within the 64-wide step
             uint sh = 2 * (i & 15);
             simdgroup_float8x8 a, b;
-            simdgroup_load(a, X + k0 + 8 * f, K);
+            simdgroup_load(a, X + t0 * K + k0 + 8 * f, K);
             b.thread_elements()[0] = (as_type<float>(((a4[i / 16] >> sh) & 3u) | 0x4B000000u) - 8388609.0f) * s0;
             b.thread_elements()[1] = (as_type<float>(((b4[i / 16] >> sh) & 3u) | 0x4B000000u) - 8388609.0f) * s1;
             simdgroup_multiply_accumulate(c, a, b, c);
         }
     }
     for (uint e = 0; e < 2; e++) {
-        uint t = fm, n = n0 + fn + e;
+        uint t = t0 + fm, n = n0 + fn + e;
         if (t < T) store_post(Y + t * O + n, c.thread_elements()[e], add, Bm + n * lr, u + t * UR, lr);
     }
 }
