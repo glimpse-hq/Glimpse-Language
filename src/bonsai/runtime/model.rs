@@ -998,6 +998,12 @@ impl Text {
 
     /// After a verify forward of `t` rows, commit the first `n` (1..=t) to the state.
     pub fn encode_accept(&mut self, cmd: &mut Cmd, wb: &Buffer, t: usize, n: usize) {
+        self.state.len += n;
+        if n == t && gpu::SWAP_STATES {
+            std::mem::swap(&mut self.s.v_conv, &mut self.state.conv);
+            std::mem::swap(&mut self.s.v_gdn, &mut self.state.gdn);
+            return;
+        }
         let s = &self.s;
         let st = &self.state;
         let c = &self.cfg;
@@ -1039,7 +1045,6 @@ impl Text {
                 }
             }
         }
-        self.state.len += n;
     }
 
     /// GPU copy of the whole state (used length of the KV cache only).

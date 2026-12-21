@@ -316,7 +316,6 @@ impl Model {
 
     /// Prefix snapshots only need layer state, so they skip the vocabulary projection.
     fn prefill(&mut self, ids: &[u32], predict: bool) -> u32 {
-        self.flush_accept();
         let mut next = 0;
         let mut i = 0;
         while i < ids.len() {
@@ -363,18 +362,10 @@ impl Model {
     }
 
     /// Commits the first `n` rows of the last `verify` call of `t` rows. The commit is encoded at the start of the
-    /// next command buffer, which saves a submit and wait per speculation round; `flush_accept` runs it on its own.
+    /// next command buffer, which saves a submit and wait per speculation round.
     fn defer_accept(&mut self, t: usize, n: usize) {
         assert!(self.pending.is_none());
         self.pending = Some((t, n));
-    }
-
-    fn flush_accept(&mut self) {
-        if self.pending.is_some() {
-            let mut cmd = self.gpu.begin();
-            encode_pending(&mut self.pending, &mut self.text, &self.w.buf, &mut cmd);
-            cmd.finish();
-        }
     }
 
     fn reset(&mut self) {
@@ -751,10 +742,10 @@ impl Model {
         if out.len() >= max_tokens {
             return None;
         }
-        self.flush_accept();
         self.text.set_ring(0, feed);
         let mut k = 0;
         let mut cmd = self.gpu.begin();
+        encode_pending(&mut self.pending, &mut self.text, &self.w.buf, &mut cmd);
         self.text.encode_step(&mut cmd, &self.w.buf, k);
         let mut prev = cmd.commit();
         while out.len() < max_tokens {

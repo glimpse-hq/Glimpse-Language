@@ -32,6 +32,8 @@ pub const PREFILL_ROWS: usize = 32;
 pub const MAX_PREFILL_ROWS: usize = PREFILL_ROWS + 16;
 /// Spread short batches across more workgroups.
 pub const SMALL_ATTN_ROWS: usize = 16;
+/// Off: replayed command buffers hold the state buffers' addresses, and swapping would double them.
+pub const SWAP_STATES: bool = false;
 
 /// All kernels as built, for identifying saved states made with other kernels.
 pub static KERNEL_BLOB: &[u8] = spv::ALL;
