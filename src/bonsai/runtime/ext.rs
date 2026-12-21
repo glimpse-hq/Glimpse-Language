@@ -1,4 +1,4 @@
-//! Glimpse-Language additions that need the runtime's private items. Ours, not synced from Glimpse-Lab.
+//! Requests on top of the runtime: the chat turn layout, context limits, cancelling and the idle state.
 
 use super::gpu::Gpu;
 use super::model::{Config, Text, VMAX};

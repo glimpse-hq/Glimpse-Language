@@ -90,14 +90,13 @@ A LoRA adapter is a safetensors file: Glimpse-Lab's export, or PEFT `adapter_mod
 
 `model.safetensors`, `config.json` and `tokenizer.json` from PrismML's MLX 2-bit pack (vision tensors optional). Keep the directory writable: the runtime caches the parsed tokenizer and prompt states there.
 
-## Bonsai runtime sync
+## Bonsai runtime
 
-The runtime is developed in Glimpse-Lab (`g1/rust/`). `src/bonsai/runtime/` is a copy, plus `ext.rs` (ours) and `scripts/bonsai-runtime.patch`. Do not edit the copied files. To pull changes:
+`src/bonsai/runtime/` started as a copy of Glimpse-Lab's `g1/rust/` and is developed here now: the two have diverged, so do not copy Lab's version over it. After a change to it, run:
 
 ```bash
-scripts/sync-bonsai.sh ../Glimpse-Lab/g1/rust
 cargo test --features bonsai
 BONSAI_MODEL_DIR=/path/to/2b cargo test --release --features bonsai --test bonsai_golden -- --ignored
 ```
 
-The golden test checks output against PrismML's MLX runtime. It deletes the model directory's `prefix-cache/`, so point it at a copy. The previous Glimpse-Lab base (`73599f3`) predates the Intel graphics changes in 0.4.1. Verify the generated diff before replacing the current runtime.
+The golden test checks output against PrismML's MLX runtime. It deletes the model directory's `prefix-cache/`, so point it at a copy.
