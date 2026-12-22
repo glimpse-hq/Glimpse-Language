@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+
+- Bonsai loads faster and uses less memory on macOS. In our tests, Glimpse C1 2B loads in 25 ms instead of 86 and keeps 56 MB while idle instead of 185. Short cleanups take about 10% less time.
+- The Bonsai runtime is developed in this repository now.
+
+### Removed
+
+- Unused Bonsai code: the single step API, logit access and the Metal profiler.
+
 ## 0.4.2
 
 ### Changed
