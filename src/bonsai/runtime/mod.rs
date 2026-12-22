@@ -507,7 +507,8 @@ impl Model {
         st.prefill = prefill.elapsed();
         st.first_token = start.elapsed();
         let decode = Instant::now();
-        if out.push(&self.tok, next) {
+        // A cancelled prefill has no first token.
+        if !out.halted() && out.push(&self.tok, next) {
             if speculate {
                 self.decode_spec(raw, out, st);
             } else {
