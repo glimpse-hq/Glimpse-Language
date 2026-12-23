@@ -32,6 +32,8 @@ pub const PREFILL_ROWS: usize = 32;
 pub const MAX_PREFILL_ROWS: usize = PREFILL_ROWS + 16;
 /// Spread short batches across more workgroups.
 pub const SMALL_ATTN_ROWS: usize = 16;
+/// Off: replayed command buffers hold the state buffers' addresses, and swapping would double them.
+pub const SWAP_STATES: bool = false;
 
 /// All kernels as built, for identifying saved states made with other kernels.
 pub static KERNEL_BLOB: &[u8] = spv::ALL;
@@ -222,6 +224,19 @@ pub fn contents<T>(b: &Buffer) -> *mut T {
     b.0.map as *mut T
 }
 
+/// The bytes of `path` (mapped on Metal, where freed heap memory would stay resident).
+pub fn map_file(path: &Path) -> Result<Vec<u8>, String> {
+    std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// Lets `f` write the first `len` bytes of a buffer, zeros before.
+pub fn fill<R>(b: &Buffer, len: usize, f: impl FnOnce(&mut [u8]) -> R) -> R {
+    let mut data = vec![0; len];
+    let r = f(&mut data);
+    write(b, 0, &data);
+    r
+}
+
 /// Host to buffer copy (through a staging buffer when the buffer is not mapped). Blocking.
 pub fn write(b: &Buffer, off: usize, data: &[u8]) {
     assert!(off + data.len() <= b.0.size);
@@ -238,22 +253,20 @@ pub fn write(b: &Buffer, off: usize, data: &[u8]) {
     });
 }
 
-/// Buffer to host copy. Blocking.
-pub fn read(b: &Buffer, off: usize, len: usize) -> Vec<u8> {
-    assert!(off + len <= b.0.size);
-    let mut out = vec![0u8; len];
+/// Appends the first `len` bytes of a buffer to `out`. Blocking.
+pub fn read(b: &Buffer, len: usize, out: &mut Vec<u8>) {
+    assert!(len <= b.0.size);
     if !b.0.map.is_null() {
-        unsafe { std::ptr::copy_nonoverlapping(b.0.map.add(off), out.as_mut_ptr(), len) };
-        return out;
+        out.extend_from_slice(unsafe { std::slice::from_raw_parts(b.0.map, len) });
+        return;
     }
     let sh = &b.0.sh;
     let stage = sh.alloc(len, true, false);
     sh.oneshot(|cb| unsafe {
-        let r = vk::BufferCopy { src_offset: off as u64, dst_offset: 0, size: len as u64 };
+        let r = vk::BufferCopy { src_offset: 0, dst_offset: 0, size: len as u64 };
         sh.device.cmd_copy_buffer(cb, b.0.buf, stage.0.buf, &[r]);
     });
-    unsafe { std::ptr::copy_nonoverlapping(stage.0.map, out.as_mut_ptr(), len) };
-    out
+    out.extend_from_slice(unsafe { std::slice::from_raw_parts(stage.0.map, len) });
 }
 
 /// Zeroes the first `len` bytes. Blocking.
@@ -360,6 +373,9 @@ struct Pipe {
     pipeline: vk::Pipeline,
     layout: vk::PipelineLayout,
 }
+
+/// Stands in for the Metal backend's file mapping: uploaded weights keep none.
+pub struct Mapping;
 
 pub struct Gpu {
     sh: Arc<Shared>,
@@ -504,8 +520,8 @@ impl Gpu {
     }
 
     /// Uploads `path` into one device buffer. Each region (file offset, bytes) moves to a 256-byte aligned
-    /// offset, written back into `regions`. Returns the buffer; there is no host mapping.
-    pub fn map_weights(&self, path: &Path, regions: &mut [(usize, usize)]) -> Result<(Buffer, *const u8, usize), String> {
+    /// offset, written back into `regions`. Returns the buffer; there is no host mapping to keep.
+    pub fn map_weights(&self, path: &Path, regions: &mut [(usize, usize)]) -> Result<(Buffer, Mapping), String> {
         use std::io::{Read, Seek, SeekFrom};
         let mut order: Vec<usize> = (0..regions.len()).collect();
         order.sort_by_key(|&i| regions[i].0);
@@ -550,7 +566,7 @@ impl Gpu {
         for (i, r) in regions.iter_mut().enumerate() {
             r.0 = dst[i];
         }
-        Ok((buf, std::ptr::null(), 0))
+        Ok((buf, Mapping))
     }
 
     pub fn begin(&self) -> Cmd<'_> {

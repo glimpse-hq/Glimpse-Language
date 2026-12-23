@@ -13,7 +13,7 @@ use std::time::Duration;
 #[cfg(bonsai_backend)]
 mod handle;
 #[cfg(bonsai_backend)]
-#[allow(clippy::all, dead_code, unsafe_op_in_unsafe_fn)]
+#[allow(clippy::all, unsafe_op_in_unsafe_fn)]
 #[rustfmt::skip]
 mod runtime;
 

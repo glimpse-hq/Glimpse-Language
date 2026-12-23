@@ -4,11 +4,10 @@
 use std::ops::ControlFlow;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicBool;
-use std::sync::{Mutex, MutexGuard};
 #[cfg(bonsai_metal)]
 use std::sync::OnceLock;
-use std::time::Duration;
+use std::sync::atomic::AtomicBool;
+use std::sync::{Mutex, MutexGuard};
 
 #[cfg(bonsai_metal)]
 use objc2_metal::{MTLCreateSystemDefaultDevice, MTLDevice, MTLGPUFamily};
@@ -16,8 +15,7 @@ use objc2_metal::{MTLCreateSystemDefaultDevice, MTLDevice, MTLGPUFamily};
 use super::runtime::Model;
 use super::runtime::ext::{Idle, RunError};
 use super::{
-    Availability, BonsaiError, BonsaiErrorKind, CONTEXT, GenerateOptions, Generation, Stats,
-    StopReason,
+    Availability, BonsaiError, BonsaiErrorKind, CONTEXT, GenerateOptions, Generation, StopReason,
 };
 
 /// Saved system prompt states, inside the model directory.
@@ -143,22 +141,10 @@ impl Handle {
         cancel: Option<&AtomicBool>,
         on_text: &mut dyn FnMut(&str) -> ControlFlow<()>,
     ) -> Result<Generation, BonsaiError> {
-        let run = self.with_model(|model| {
-            model.run(
-                system,
-                user,
-                options.max_tokens,
-                options.stop_at_eos,
-                options.speculate,
-                options.save_prompt,
-                cancel,
-                on_text,
-            )
-        })?;
-        let st = run.stats;
+        let run = self.with_model(|model| model.run(system, user, options, cancel, on_text))?;
         let stop = if run.stopped {
             StopReason::Stopped
-        } else if st.gen_tokens < run.max_tokens {
+        } else if run.stats.generated_tokens < run.max_tokens {
             StopReason::Eos
         } else if run.max_tokens < options.max_tokens {
             StopReason::ContextFull
@@ -168,16 +154,7 @@ impl Handle {
         Ok(Generation {
             text: run.text.trim().to_string(),
             stop,
-            stats: Stats {
-                prompt_tokens: st.prompt_tokens,
-                cached_tokens: st.cached_tokens,
-                generated_tokens: st.gen_tokens,
-                prefill: Duration::from_secs_f64(st.prefill_s),
-                first_token: Duration::from_secs_f64(st.ttft_s),
-                decode: Duration::from_secs_f64(st.decode_s),
-                drafted: st.drafted,
-                accepted: st.accepted,
-            },
+            stats: run.stats,
         })
     }
 
@@ -209,8 +186,8 @@ impl Handle {
                 let adapter = self.adapter.as_deref();
                 let woken = guarded(move || {
                     let mut model = idle.wake();
-                    if adapter.is_some() {
-                        model.set_lora(adapter, 1.0)?;
+                    if let Some(adapter) = adapter {
+                        model.set_lora(adapter)?;
                     }
                     Ok(model)
                 })
@@ -236,8 +213,8 @@ fn load_model(dir: &Path, adapter: Option<&Path>) -> Result<Model, BonsaiError> 
     guarded(|| {
         let mut model = Model::load(dir, CONTEXT)?;
         model.prefix_dir = Some(dir.join(PREFIX_DIR));
-        if adapter.is_some() {
-            model.set_lora(adapter, 1.0)?;
+        if let Some(adapter) = adapter {
+            model.set_lora(adapter)?;
         }
         model.remove_stale_prefixes();
         Ok(model)
@@ -265,6 +242,5 @@ fn run_error(err: RunError) -> BonsaiError {
             format!("prompt is {tokens} tokens, context holds {context} with room for output"),
         ),
         RunError::Cancelled => BonsaiError::new(BonsaiErrorKind::Cancelled, "cancelled"),
-        RunError::Runtime(message) => BonsaiError::new(BonsaiErrorKind::Runtime, message),
     }
 }

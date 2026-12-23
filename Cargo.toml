@@ -1,6 +1,6 @@
 [package]
 name = "glimpse-language"
-version = "0.4.2"
+version = "0.5.0"
 edition = "2024"
 resolver = "3"
 rust-version = "1.100"
@@ -11,11 +11,10 @@ repository = "https://github.com/glimpse-hq/Glimpse-Language"
 
 [features]
 default = []
-apple = ["dep:serde", "dep:serde_json"]
+apple = ["dep:serde_json"]
 bonsai = ["dep:serde_json", "dep:objc2", "dep:objc2-foundation", "dep:objc2-metal", "dep:dispatch2", "dep:libc", "dep:half", "dep:regex", "dep:ash"]
 
 [dependencies]
-serde = { version = "1", features = ["derive"], optional = true }
 serde_json = { version = "1.0.157", optional = true }
 half = { version = "2", default-features = false, optional = true }
 regex = { version = "1", default-features = false, features = ["std", "perf", "unicode"], optional = true }

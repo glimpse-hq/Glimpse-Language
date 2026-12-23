@@ -178,8 +178,6 @@ pub struct State {
     pub cap: usize,
     /// Tokens in the KV cache.
     pub len: usize,
-    /// Next mrope position.
-    pub pos: i32,
 }
 
 struct Scratch {
@@ -258,7 +256,6 @@ impl State {
             vc: gpu.buffer(n_attn * ctx * cfg.kv_width() * 4),
             cap: ctx,
             len: 0,
-            pos: 0,
         }
     }
 }
@@ -386,28 +383,18 @@ impl Text {
         self.layers.len()
     }
 
-    /// Installs (or with None removes) a LoRA adapter. The caller drops any cached state.
-    pub fn set_lora(&mut self, gpu: &Gpu, lora: Option<Lora>) {
-        self.lora = lora.map(|lora| LoraState {
+    /// Installs a LoRA adapter. The caller drops any cached state.
+    pub fn set_lora(&mut self, gpu: &Gpu, lora: Lora) {
+        self.lora = Some(LoraState {
             u: gpu.buffer(TMAX * lora.max_rows * 4),
             lora,
         });
     }
 
-    /// (adapted linears, rank) of the installed adapter.
-    pub fn lora_info(&self) -> Option<(usize, usize)> {
-        self.lora.as_ref().map(|l| (l.lora.linears, l.lora.rank))
-    }
-
     pub fn reset(&mut self) {
         self.state.len = 0;
-        self.state.pos = 0;
         gpu::zero(&self.state.gdn, self.n_gdn * self.cfg.gdn_state() * 4);
         gpu::zero(&self.state.conv, self.n_gdn * self.cfg.conv_state() * 4);
-    }
-
-    pub fn hidden(&self) -> &Buffer {
-        &self.s.h
     }
 
     pub fn write_ids(&self, ids: &[u32]) {
@@ -417,14 +404,11 @@ impl Text {
         }
     }
 
-    /// Positions [3][T] for the chunk; text tokens use the same position in all three rows.
-    pub fn write_pos(&self, pos: &[[i32; 3]]) {
-        let t = pos.len();
+    /// Positions of the next `t` tokens. The kernels take mrope rows [3][T], all the same for text.
+    pub fn write_pos(&self, t: usize) {
         let p = contents::<i32>(&self.s.pos);
-        for (i, ps) in pos.iter().enumerate() {
-            for r in 0..3 {
-                unsafe { *p.add(r * t + i) = ps[r] };
-            }
+        for i in 0..3 * t {
+            unsafe { *p.add(i) = (self.state.len + i % t) as i32 };
         }
     }
 
@@ -476,14 +460,19 @@ impl Text {
         // Metal: fused shared-input kernels; Vulkan keeps per-matrix dispatches (gpu_vk maps them to qmm_cm)
         #[cfg(target_os = "macos")]
         {
-            // T = 2, 3: qmvr (decode math per row); verify batches: qmvxm, 8 rows per pass; prefill: qmm tiles
-            let (kernel, step) = match t {
-                2 | 3 => ("qmvr", t),
-                4..=16 => ("qmvxm", 8),
-                _ => ("qmm", t),
-            };
-            for c in (0..t).step_by(step) {
-                self.qmm_fused(kernel, cmd, wb, ls, x, c, (t - c).min(step), add, group);
+            // T = 2, 3: qmvr (decode math per row). Above that qmvxm (8 tokens a tile) and qmm (32) give the same bits:
+            // qmm costs less per token on full tiles, but needs more than 64 of them to fill the GPU.
+            let total: usize = ls.iter().map(|(l, _)| l.o).sum();
+            if t <= 3 {
+                self.qmm_fused("qmvr", cmd, wb, ls, x, 0, t, add, group);
+            } else if t <= 24 || total / 64 * t.div_ceil(32) <= 64 {
+                self.qmm_fused("qmvxm", cmd, wb, ls, x, 0, t, add, group);
+            } else {
+                let tail = if t % 32 <= 16 { t % 32 } else { 0 };
+                self.qmm_fused("qmm", cmd, wb, ls, x, 0, t - tail, add, group);
+                if tail > 0 {
+                    self.qmm_fused("qmvxm", cmd, wb, ls, x, t - tail, tail, add, group);
+                }
             }
         }
         #[cfg(not(target_os = "macos"))]
@@ -550,7 +539,7 @@ impl Text {
         }
         match kernel {
             "qmvr" => cmd.run(kernel, &args, (total / 8, 1, 1), (64 * t, 1, 1)),
-            "qmvxm" => cmd.run(kernel, &args, (total / 32, 1, 1), (128, 1, 1)),
+            "qmvxm" => cmd.run(kernel, &args, (total / 32, t.div_ceil(8), 1), (128, 1, 1)),
             _ => cmd.run(kernel, &args, (total / 64, t.div_ceil(32), 1), (64, 1, 1)),
         }
     }
@@ -657,7 +646,7 @@ impl Text {
     }
 
     /// Encodes the layers for `t` rows already in `h`. `verify` keeps GDN inputs per layer and writes
-    /// candidate states to scratch so `accept` can commit any prefix.
+    /// candidate states to scratch so `encode_accept` can commit any prefix.
     pub fn encode_layers(&self, cmd: &mut Cmd, wb: &Buffer, t: usize, verify: bool) {
         self.encode_layers_at(cmd, wb, t, verify, B(&self.s.pos, 0));
     }
@@ -984,18 +973,10 @@ impl Text {
         (0..n).map(|i| unsafe { *p.add(i) }).collect()
     }
 
-    pub fn logits(&self, row: usize) -> Vec<f32> {
-        let v = self.cfg.vocab;
-        gpu::read(&self.s.logits, row * v * 4, v * 4)
-            .chunks_exact(4)
-            .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
-            .collect()
-    }
-
     /// Encodes one decode step that reads its token from ring slot `k % 2` and writes the next token to
     /// slot `(k + 1) % 2`, so steps can be queued without a host round trip.
     pub fn encode_step(&mut self, cmd: &mut Cmd, wb: &Buffer, k: usize) {
-        let p = self.state.pos;
+        let p = self.state.len as i32;
         let dp = contents::<i32>(&self.s.dpos);
         for r in 0..3 {
             unsafe { *dp.add((k % 2) * 3 + r) = p };
@@ -1005,7 +986,6 @@ impl Text {
         self.encode_layers_at(cmd, wb, 1, false, B(&self.s.dpos, (k % 2) * 12));
         self.encode_head_to(cmd, wb, 0, 1, B(&self.s.dtok, b));
         self.state.len += 1;
-        self.state.pos += 1;
     }
 
     pub fn ring(&self, k: usize) -> u32 {
@@ -1018,6 +998,12 @@ impl Text {
 
     /// After a verify forward of `t` rows, commit the first `n` (1..=t) to the state.
     pub fn encode_accept(&mut self, cmd: &mut Cmd, wb: &Buffer, t: usize, n: usize) {
+        self.state.len += n;
+        if n == t && gpu::SWAP_STATES {
+            std::mem::swap(&mut self.s.v_conv, &mut self.state.conv);
+            std::mem::swap(&mut self.s.v_gdn, &mut self.state.gdn);
+            return;
+        }
         let s = &self.s;
         let st = &self.state;
         let c = &self.cfg;
@@ -1059,8 +1045,6 @@ impl Text {
                 }
             }
         }
-        self.state.len += n;
-        self.state.pos += n as i32;
     }
 
     /// GPU copy of the whole state (used length of the KV cache only).
@@ -1081,7 +1065,7 @@ impl Text {
     }
 
     /// A snapshot's buffers and their used bytes (GDN state, conv state, K, V), for saving and loading it with
-    /// `gpu::read` and `gpu::write`. Only while no GPU work writes `s`.
+    /// `gpu::read` and `gpu::fill`. Only while no GPU work writes `s`.
     pub fn state_parts<'a>(&self, s: &'a State) -> [(&'a Buffer, usize); 4] {
         let c = &self.cfg;
         let kv = self.n_attn * s.cap * c.kv_width() * 4;
@@ -1091,84 +1075,5 @@ impl Text {
             (&s.kc, kv),
             (&s.vc, kv),
         ]
-    }
-}
-
-impl Text {
-    /// Microbenchmark of the matvec kernels on the head and an MLP matrix (GB/s of weight bytes).
-    pub fn bench_qmv(
-        &self,
-        gpu: &Gpu,
-        wb: &Buffer,
-        kernel: &str,
-        rows_per_tg: usize,
-        threads: usize,
-    ) {
-        let (qkv, z, out) = match &self.layers[0].mixer {
-            Mixer::Gdn { qkv, z, out, .. } => (*qkv, *z, *out),
-            _ => unreachable!(),
-        };
-        let q = match &self.layers[3].mixer {
-            Mixer::Attn { q, .. } => *q,
-            _ => unreachable!(),
-        };
-        for (name, l) in [
-            ("head", self.embed),
-            ("qkv", qkv),
-            ("z", z),
-            ("out", out),
-            ("q", q),
-            ("gate", self.layers[0].gate),
-            ("down", self.layers[0].down),
-            (
-                "kproj",
-                match &self.layers[3].mixer {
-                    Mixer::Attn { k, .. } => *k,
-                    _ => unreachable!(),
-                },
-            ),
-        ] {
-            if name == "head" && std::env::var_os("BONSAI_KGY").is_some() {
-                continue;
-            }
-            let bytes = l.o * l.k / 4 + l.o * l.k / 128 * 2;
-            let reps = (2_000_000_000 / bytes).clamp(5, 2000);
-            let run = |n: usize| {
-                let mut cmd = gpu.begin();
-                for _ in 0..n {
-                    let kt: u32 = std::env::var("BONSAI_KT").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
-                    let mut args: Vec<Arg> = vec![
-                        B(wb, l.w).into(),
-                        B(wb, l.s).into(),
-                        B(&self.s.xr, 0).into(),
-                        B(&self.s.logits, 0).into(),
-                        (l.k as u32).into(),
-                        (l.o as u32).into(),
-                        0u32.into(),
-                    ];
-                    if kt > 0 {
-                        args.extend([kt.into(), B(&self.s.xr, 0).into(), B(&self.s.xr, 0).into(), 0u32.into(), 0u32.into()]);
-                    } else {
-                        args.extend([B(&self.s.xr, 0).into(), B(&self.s.xr, 0).into(), 0u32.into()]);
-                    }
-                    let gy: usize = std::env::var("BONSAI_KGY").ok().and_then(|v| v.parse().ok()).unwrap_or(1);
-                    cmd.run(kernel, &args, (l.o / rows_per_tg, gy, 1), (threads, 1, 1));
-                }
-                let t = std::time::Instant::now();
-                cmd.finish();
-                t.elapsed().as_secs_f64()
-            };
-            run(3);
-            let t = std::time::Instant::now();
-            run(reps);
-            let dt = t.elapsed().as_secs_f64() / reps as f64;
-            eprintln!(
-                "{kernel} {name:6} {}x{} {:7.1} us  {:6.1} GB/s",
-                l.o,
-                l.k,
-                dt * 1e6,
-                bytes as f64 / dt / 1e9
-            );
-        }
     }
 }

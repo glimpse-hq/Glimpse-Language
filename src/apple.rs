@@ -124,8 +124,6 @@ mod shim {
     use std::ffi::{CStr, CString, c_char};
     use std::time::Duration;
 
-    use serde::Deserialize;
-
     use super::{AppleAvailability, AppleError, AppleErrorKind};
 
     unsafe extern "C" {
@@ -166,16 +164,6 @@ mod shim {
         cstring(language).is_ok_and(|code| unsafe { gl_apple_supports_language(code.as_ptr()) })
     }
 
-    #[derive(Deserialize)]
-    struct ShimResponse {
-        #[serde(default)]
-        text: String,
-        #[serde(default)]
-        error: Option<String>,
-        #[serde(default)]
-        kind: Option<String>,
-    }
-
     pub fn generate(
         instructions: &str,
         prompt: &str,
@@ -203,11 +191,14 @@ mod shim {
             .to_string_lossy()
             .into_owned();
         unsafe { gl_apple_string_free(ptr) };
-        let response: ShimResponse = serde_json::from_str(&raw)
+        let response: serde_json::Value = serde_json::from_str(&raw)
             .map_err(|err| error(AppleErrorKind::Other, format!("bad shim response: {err}")))?;
-        match response.error {
-            Some(message) => Err(error(error_kind(response.kind.as_deref()), message)),
-            None => Ok(response.text.trim().to_string()),
+        if let Some(message) = response["error"].as_str() {
+            return Err(error(error_kind(response["kind"].as_str()), message));
+        }
+        match response["text"].as_str() {
+            Some(text) => Ok(text.trim().to_string()),
+            None => Err(error(AppleErrorKind::Other, "bad shim response: no text")),
         }
     }
 
